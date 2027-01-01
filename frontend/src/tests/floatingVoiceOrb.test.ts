@@ -1,7 +1,12 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import FloatingVoiceOrb, { normalizeOrbState } from '../components/voice/FloatingVoiceOrb';
+import FloatingVoiceOrb, {
+  DRAG_THRESHOLD_PX,
+  computeWaveformBars,
+  isDragExceeded,
+  normalizeOrbState,
+} from '../components/voice/FloatingVoiceOrb';
 import apiClient from '../api/client';
 
 describe('FloatingVoiceOrb & API Client Integration', () => {
@@ -61,5 +66,54 @@ describe('FloatingVoiceOrb & API Client Integration', () => {
       { method: 'POST', body: JSON.stringify({ corner: 'top_left' }) },
       8000
     );
+
+    await apiClient.startFloatingOrbDrag();
+    expect(reqSpy).toHaveBeenCalledWith('/agent/voice/orb/drag/start', { method: 'POST' }, 5000);
+
+    await apiClient.moveFloatingOrbDrag(320, 180);
+    expect(reqSpy).toHaveBeenCalledWith(
+      '/agent/voice/orb/drag/move',
+      { method: 'POST', body: JSON.stringify({ x: 320, y: 180 }) },
+      5000
+    );
+
+    await apiClient.endFloatingOrbDrag({ x: 320, y: 180 });
+    expect(reqSpy).toHaveBeenCalledWith(
+      '/agent/voice/orb/drag/end',
+      { method: 'POST', body: JSON.stringify({ x: 320, y: 180 }) },
+      8000
+    );
+
+    await apiClient.resetFloatingOrbPosition();
+    expect(reqSpy).toHaveBeenCalledWith('/agent/voice/orb/reset-position', { method: 'POST' }, 8000);
+  });
+
+  it('distinguishes click vs drag accurately using movement threshold', () => {
+    expect(DRAG_THRESHOLD_PX).toBe(6);
+    expect(isDragExceeded(0, 0)).toBe(false);
+    expect(isDragExceeded(3, 4)).toBe(false); // 5px < 6px -> click
+    expect(isDragExceeded(6, 0)).toBe(true); // 6px >= 6px -> drag
+    expect(isDragExceeded(-5, -5)).toBe(true);
+  });
+
+  it('enforces strict recording/speaking gating for dynamic orb states', () => {
+    expect(normalizeOrbState('listening', { isRecording: false })).toBe('starting');
+    expect(normalizeOrbState('listening', { isRecording: true })).toBe('listening');
+    expect(normalizeOrbState('speaking', { isSpeaking: false })).toBe('processing');
+    expect(normalizeOrbState('speaking', { isSpeaking: true })).toBe('speaking');
+  });
+
+  it('computes calm baseline and active FFT waveform bars accurately', () => {
+    const idleBars = computeWaveformBars([0.8, 0.9], 0.5, false, 16);
+    expect(idleBars).toHaveLength(16);
+    expect(idleBars.every((b) => b === 0.08)).toBe(true);
+
+    const silentActiveBars = computeWaveformBars([0, 0, 0, 0], 0, true, 16);
+    expect(silentActiveBars.every((b) => b === 0.08)).toBe(true);
+
+    const liveBars = computeWaveformBars([0.2, 0.6, 0.9, 0.4], 0.15, true, 16);
+    expect(liveBars).toHaveLength(16);
+    expect(Math.max(...liveBars)).toBeGreaterThan(0.8);
+    expect(liveBars.every((b) => b >= 0.08 && b <= 1.0)).toBe(true);
   });
 });

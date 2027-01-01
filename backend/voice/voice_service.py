@@ -143,6 +143,13 @@ class VoiceSettingsManager:
         "floating_orb_x": None,
         "floating_orb_y": None,
         "floating_orb_animations": True,
+        "floating_orb_snap_to_edge": False,
+        "floating_orb_opacity": 0.96,
+        "floating_orb_default_mode": "compact",
+        "floating_orb_dynamic_enabled": True,
+        "floating_orb_live_visualization": True,
+        "floating_orb_animation_intensity": "balanced",
+        "floating_orb_respect_reduced_motion": True,
     }
 
     def __init__(self, config_path: Optional[Path] = None) -> None:
@@ -219,9 +226,26 @@ class VoiceSettingsManager:
                             "floating_orb_visible",
                             "floating_orb_show_when_idle",
                             "floating_orb_animations",
+                            "floating_orb_snap_to_edge",
+                            "floating_orb_dynamic_enabled",
+                            "floating_orb_live_visualization",
+                            "floating_orb_respect_reduced_motion",
                         ):
                             if bool_key in raw:
                                 merged[bool_key] = bool(raw[bool_key])
+                        if "floating_orb_opacity" in raw:
+                            try:
+                                merged["floating_orb_opacity"] = round(max(0.55, min(1.0, float(raw["floating_orb_opacity"]))), 2)
+                            except (TypeError, ValueError):
+                                pass
+                        if "floating_orb_default_mode" in raw and isinstance(raw["floating_orb_default_mode"], str):
+                            mode = raw["floating_orb_default_mode"].strip().lower()
+                            if mode in ("compact", "expanded"):
+                                merged["floating_orb_default_mode"] = mode
+                        if "floating_orb_animation_intensity" in raw and isinstance(raw["floating_orb_animation_intensity"], str):
+                            intensity = raw["floating_orb_animation_intensity"].strip().lower()
+                            if intensity in ("subtle", "balanced", "expressive"):
+                                merged["floating_orb_animation_intensity"] = intensity
                         if "floating_orb_corner" in raw and isinstance(raw["floating_orb_corner"], str):
                             corner = raw["floating_orb_corner"].strip().lower()
                             if corner in ("top_left", "top_right", "bottom_left", "bottom_right", "custom"):
@@ -284,9 +308,25 @@ class VoiceSettingsManager:
                     "floating_orb_visible",
                     "floating_orb_show_when_idle",
                     "floating_orb_animations",
+                    "floating_orb_snap_to_edge",
+                    "floating_orb_dynamic_enabled",
+                    "floating_orb_live_visualization",
+                    "floating_orb_respect_reduced_motion",
                 ):
                     if bool_key in updates and updates[bool_key] is not None:
                         next_settings[bool_key] = bool(updates[bool_key])
+                if "floating_orb_opacity" in updates and updates["floating_orb_opacity"] is not None:
+                    next_settings["floating_orb_opacity"] = round(max(0.55, min(1.0, float(updates["floating_orb_opacity"]))), 2)
+                if "floating_orb_default_mode" in updates and updates["floating_orb_default_mode"] is not None:
+                    mode = str(updates["floating_orb_default_mode"]).strip().lower()
+                    if mode not in ("compact", "expanded"):
+                        raise ValueError(f"Invalid floating orb default mode '{mode}'.")
+                    next_settings["floating_orb_default_mode"] = mode
+                if "floating_orb_animation_intensity" in updates and updates["floating_orb_animation_intensity"] is not None:
+                    intensity = str(updates["floating_orb_animation_intensity"]).strip().lower()
+                    if intensity not in ("subtle", "balanced", "expressive"):
+                        raise ValueError(f"Invalid floating orb animation intensity '{intensity}'.")
+                    next_settings["floating_orb_animation_intensity"] = intensity
                 if "floating_orb_corner" in updates and updates["floating_orb_corner"] is not None:
                     corner = str(updates["floating_orb_corner"]).strip().lower()
                     if corner not in ("top_left", "top_right", "bottom_left", "bottom_right", "custom"):
@@ -674,9 +714,6 @@ class VoiceService:
 
         cfg = self.settings_manager.get_settings()
         if cfg.get("tts_enabled", True) and reply and not self._interrupted_flag and not get_shared_emergency_stop_manager().is_emergency_stop_active():
-            with self._lock:
-                self._phase = PHASE_SPEAKING
-                self._emit_event("phase_changed", phase=PHASE_SPEAKING, response=reply)
             self._speak_safe(reply)
 
         with self._lock:
@@ -1113,12 +1150,9 @@ class VoiceService:
                         self._emit_event("voice_stopped", reason="Halted by Emergency Stop")
                     break
 
-                # 5. Speak response through Piper TTS if enabled
+                # 5. Speak response through Piper TTS if enabled (PHASE_SPEAKING activates only when playback starts)
                 cfg = self.settings_manager.get_settings()
                 if cfg.get("tts_enabled", True) and response_text and not self._stop_event.is_set():
-                    with self._lock:
-                        self._phase = PHASE_SPEAKING
-                        self._emit_event("phase_changed", phase=PHASE_SPEAKING, response=response_text)
                     self._speak_safe(response_text)
 
         finally:
@@ -1129,9 +1163,23 @@ class VoiceService:
             logger.info("Voice Mode worker loop exited.")
 
     def _speak_safe(self, text: str) -> None:
-        """Synthesize and play speech through Piper TTS, handling cancellation or model errors gracefully."""
+        """Synthesize and play speech through Piper TTS, entering PHASE_SPEAKING only during active playback."""
         if not text or not text.strip() or self._stop_event.is_set() or self._interrupted_flag:
             return
+
+        def _on_start() -> None:
+            with self._lock:
+                if self._stop_event.is_set() or self._interrupted_flag:
+                    return
+                self._phase = PHASE_SPEAKING
+                self._emit_event("phase_changed", phase=PHASE_SPEAKING, response=text)
+
+        def _on_end() -> None:
+            with self._lock:
+                if self._phase == PHASE_SPEAKING:
+                    self._phase = PHASE_IDLE if not self._is_active else PHASE_STARTING
+                    self._emit_event("phase_changed", phase=self._phase)
+
         try:
             cfg = self.settings_manager.get_settings()
             desired_model = resolve_piper_voice_path(cfg.get("piper_voice"))
@@ -1139,7 +1187,26 @@ class VoiceService:
                 self.pipeline.tts = TextToSpeech(model_path=str(desired_model))
             if self.pipeline.tts.voice is None:
                 self.pipeline.tts.load_model()
-            self.pipeline.speak(text, cleanup_temp_file=True)
+            speak_fn = self.pipeline.speak
+            supports_cbs = False
+            try:
+                sig = inspect.signature(speak_fn)
+                supports_cbs = "on_playback_start" in sig.parameters
+            except (TypeError, ValueError):
+                supports_cbs = False
+            if supports_cbs:
+                speak_fn(
+                    text,
+                    cleanup_temp_file=True,
+                    on_playback_start=_on_start,
+                    on_playback_end=_on_end,
+                )
+            else:
+                _on_start()
+                try:
+                    speak_fn(text, cleanup_temp_file=True)
+                finally:
+                    _on_end()
         except TextToSpeechError as tts_err:
             logger.warning(f"Piper TTS error during voice playback: {tts_err}")
             with self._lock:
@@ -1327,34 +1394,55 @@ class VoiceService:
             ]
 
             rec_active = bool(getattr(self.pipeline.recorder, "is_recording", False)) or self._ptt_active
-            raw_telemetry = (
-                self.pipeline.recorder.get_live_telemetry()
-                if hasattr(self.pipeline.recorder, "get_live_telemetry")
-                else {
-                    "rms_level": float(getattr(self.pipeline.recorder, "current_rms", 0.0)),
-                    "peak_level": float(getattr(self.pipeline.recorder, "current_peak", 0.0)),
-                    "is_speech": bool(getattr(self.pipeline.recorder, "current_is_speech", False)),
-                    "bands": list(getattr(self.pipeline.recorder, "current_bands", [0.0] * 16)),
+            tts_active = bool(getattr(self.pipeline, "is_speaking", False))
+            if rec_active:
+                raw_telemetry = (
+                    self.pipeline.recorder.get_live_telemetry()
+                    if hasattr(self.pipeline.recorder, "get_live_telemetry")
+                    else {
+                        "rms_level": float(getattr(self.pipeline.recorder, "current_rms", 0.0)),
+                        "peak_level": float(getattr(self.pipeline.recorder, "current_peak", 0.0)),
+                        "is_speech": bool(getattr(self.pipeline.recorder, "current_is_speech", False)),
+                        "bands": list(getattr(self.pipeline.recorder, "current_bands", [0.0] * 16)),
+                    }
+                )
+                audio_telemetry = {
+                    "active": True,
+                    "mode": "microphone",
+                    "rms_level": raw_telemetry["rms_level"],
+                    "peak_level": raw_telemetry["peak_level"],
+                    "is_speech": raw_telemetry["is_speech"],
+                    "bands": raw_telemetry["bands"],
                 }
-            )
-            telemetry_mode = (
-                "microphone"
-                if rec_active
-                else ("tts" if self._phase == PHASE_SPEAKING else "idle")
-            )
-            audio_telemetry = {
-                "active": bool(rec_active or self._phase == PHASE_SPEAKING),
-                "mode": telemetry_mode,
-                "rms_level": raw_telemetry["rms_level"] if rec_active else 0.0,
-                "peak_level": raw_telemetry["peak_level"] if rec_active else 0.0,
-                "is_speech": raw_telemetry["is_speech"] if rec_active else False,
-                "bands": raw_telemetry["bands"] if rec_active else [0.0] * 16,
-            }
+            elif tts_active:
+                tts_tel = (
+                    self.pipeline.get_tts_telemetry()
+                    if hasattr(self.pipeline, "get_tts_telemetry")
+                    else {"rms_level": 0.0, "peak_level": 0.0, "is_speech": False, "bands": [0.0] * 16}
+                )
+                audio_telemetry = {
+                    "active": True,
+                    "mode": "tts",
+                    "rms_level": tts_tel["rms_level"],
+                    "peak_level": tts_tel["peak_level"],
+                    "is_speech": tts_tel["is_speech"],
+                    "bands": tts_tel["bands"],
+                }
+            else:
+                audio_telemetry = {
+                    "active": False,
+                    "mode": "idle",
+                    "rms_level": 0.0,
+                    "peak_level": 0.0,
+                    "is_speech": False,
+                    "bands": [0.0] * 16,
+                }
 
             return {
                 "is_active": self._is_active,
                 "phase": self._phase,
                 "is_recording": rec_active,
+                "is_speaking": tts_active,
                 "is_ptt_active": self._ptt_active,
                 "audio_telemetry": audio_telemetry,
                 "wake_word_enabled": cfg.get("wake_word_enabled", False),

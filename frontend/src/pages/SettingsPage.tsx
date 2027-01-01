@@ -1179,28 +1179,247 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
               <div className="settings-row">
                 <div className="settings-row-info">
-                  <div className="settings-row-title">Screen Corner Position</div>
+                  <div className="settings-row-title">Enable Dynamic AI Orb</div>
                   <div className="settings-row-subtitle">
-                    Choose which screen corner anchors the floating orb (supports multi-monitor displays).
+                    React visually to real backend AI states (idle, starting, listening, processing, planning, executing, speaking, error).
+                  </div>
+                </div>
+                <label className="vp-toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={settings?.floating_orb_dynamic_enabled ?? true}
+                    onChange={(e) =>
+                      handleUpdateOrbSetting(
+                        { floating_orb_dynamic_enabled: e.target.checked },
+                        e.target.checked ? 'Dynamic AI Orb enabled.' : 'Dynamic AI Orb disabled.'
+                      )
+                    }
+                    disabled={!isBackendConnected || isSaving}
+                    data-testid="toggle-floating-orb-dynamic"
+                  />
+                  <span className="vp-toggle-track" aria-hidden="true">
+                    <span className="vp-toggle-thumb" />
+                  </span>
+                  <span className="vp-toggle-text">
+                    {settings?.floating_orb_dynamic_enabled ?? true ? 'Dynamic' : 'Static'}
+                  </span>
+                </label>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title">Live Voice Visualization</div>
+                  <div className="settings-row-subtitle">
+                    Animate the orb glow and 16-band waveform using local microphone RMS/FFT and active Piper TTS playback.
+                  </div>
+                </div>
+                <label className="vp-toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={settings?.floating_orb_live_visualization ?? true}
+                    onChange={(e) =>
+                      handleUpdateOrbSetting(
+                        { floating_orb_live_visualization: e.target.checked },
+                        e.target.checked ? 'Live voice visualization enabled.' : 'Live voice visualization disabled.'
+                      )
+                    }
+                    disabled={!isBackendConnected || isSaving}
+                    data-testid="toggle-floating-orb-visualization"
+                  />
+                  <span className="vp-toggle-track" aria-hidden="true">
+                    <span className="vp-toggle-thumb" />
+                  </span>
+                  <span className="vp-toggle-text">
+                    {settings?.floating_orb_live_visualization ?? true ? 'Live' : 'Off'}
+                  </span>
+                </label>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title">Default Orb Mode</div>
+                  <div className="settings-row-subtitle">
+                    Choose whether the floating orb starts in minimal Compact mode or Expanded control panel mode.
                   </div>
                 </div>
                 <select
                   className="settings-select"
-                  value={settings?.floating_orb_corner || 'bottom_right'}
+                  value={settings?.floating_orb_default_mode || 'compact'}
                   onChange={(e) =>
                     handleUpdateOrbSetting(
-                      { floating_orb_corner: e.target.value },
-                      `Floating orb corner updated to ${e.target.value.replace('_', ' ')}.`
+                      { floating_orb_default_mode: e.target.value },
+                      `Default floating orb mode set to ${e.target.value}.`
                     )
                   }
                   disabled={!isBackendConnected || isSaving}
-                  data-testid="select-floating-orb-corner"
+                  data-testid="select-floating-orb-default-mode"
                 >
-                  <option value="bottom_right">Bottom Right</option>
-                  <option value="bottom_left">Bottom Left</option>
-                  <option value="top_right">Top Right</option>
-                  <option value="top_left">Top Left</option>
+                  <option value="compact">Compact Pill</option>
+                  <option value="expanded">Expanded Panel</option>
                 </select>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title">Animation Intensity</div>
+                  <div className="settings-row-subtitle">
+                    Tune how strongly the orb pulses and responds to audio activity.
+                  </div>
+                </div>
+                <select
+                  className="settings-select"
+                  value={settings?.floating_orb_animation_intensity || 'balanced'}
+                  onChange={(e) =>
+                    handleUpdateOrbSetting(
+                      { floating_orb_animation_intensity: e.target.value },
+                      `Floating orb animation intensity set to ${e.target.value}.`
+                    )
+                  }
+                  disabled={!isBackendConnected || isSaving}
+                  data-testid="select-floating-orb-intensity"
+                >
+                  <option value="subtle">Subtle</option>
+                  <option value="balanced">Balanced</option>
+                  <option value="expressive">Expressive</option>
+                </select>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title">Respect Reduced Motion</div>
+                  <div className="settings-row-subtitle">
+                    Automatically disable pulsing and spinning effects when Windows reduced motion is enabled.
+                  </div>
+                </div>
+                <label className="vp-toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={settings?.floating_orb_respect_reduced_motion ?? true}
+                    onChange={(e) =>
+                      handleUpdateOrbSetting(
+                        { floating_orb_respect_reduced_motion: e.target.checked },
+                        e.target.checked
+                          ? 'Floating orb will respect OS reduced-motion preference.'
+                          : 'Floating orb reduced-motion override disabled.'
+                      )
+                    }
+                    disabled={!isBackendConnected || isSaving}
+                    data-testid="toggle-floating-orb-reduced-motion"
+                  />
+                  <span className="vp-toggle-track" aria-hidden="true">
+                    <span className="vp-toggle-thumb" />
+                  </span>
+                  <span className="vp-toggle-text">
+                    {settings?.floating_orb_respect_reduced_motion ?? true ? 'Respect OS' : 'Ignore OS'}
+                  </span>
+                </label>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title">Edge Snapping</div>
+                  <div className="settings-row-subtitle">
+                    Snap smoothly to the nearest monitor edge after dragging, or leave off for completely free placement.
+                  </div>
+                </div>
+                <label className="vp-toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={settings?.floating_orb_snap_to_edge ?? false}
+                    onChange={(e) =>
+                      handleUpdateOrbSetting(
+                        { floating_orb_snap_to_edge: e.target.checked },
+                        e.target.checked ? 'Orb edge snapping enabled.' : 'Orb edge snapping disabled (free placement).'
+                      )
+                    }
+                    disabled={!isBackendConnected || isSaving}
+                    data-testid="toggle-floating-orb-snap"
+                  />
+                  <span className="vp-toggle-track" aria-hidden="true">
+                    <span className="vp-toggle-thumb" />
+                  </span>
+                  <span className="vp-toggle-text">
+                    {settings?.floating_orb_snap_to_edge ? 'Snap On' : 'Free Move'}
+                  </span>
+                </label>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title">
+                    Orb Opacity ({Math.round((settings?.floating_orb_opacity ?? 0.96) * 100)}%)
+                  </div>
+                  <div className="settings-row-subtitle">
+                    Adjust floating orb window transparency cleanly without affecting rounded borders.
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={0.55}
+                  max={1}
+                  step={0.01}
+                  value={settings?.floating_orb_opacity ?? 0.96}
+                  onChange={(e) =>
+                    handleUpdateOrbSetting(
+                      { floating_orb_opacity: Number(e.target.value) },
+                      `Floating orb opacity set to ${Math.round(Number(e.target.value) * 100)}%.`
+                    )
+                  }
+                  disabled={!isBackendConnected || isSaving}
+                  aria-label="Floating orb opacity"
+                  data-testid="slider-floating-orb-opacity"
+                  style={{ width: '160px' }}
+                />
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title">Screen Position &amp; Reset</div>
+                  <div className="settings-row-subtitle">
+                    Drag the orb anywhere across monitors, anchor to a corner, or reset to the default position.
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <select
+                    className="settings-select"
+                    value={settings?.floating_orb_corner || 'bottom_right'}
+                    onChange={(e) =>
+                      handleUpdateOrbSetting(
+                        {
+                          floating_orb_corner: e.target.value,
+                          ...(e.target.value !== 'custom' ? { floating_orb_x: null, floating_orb_y: null } : {}),
+                        },
+                        `Floating orb corner updated to ${e.target.value.replace('_', ' ')}.`
+                      )
+                    }
+                    disabled={!isBackendConnected || isSaving}
+                    data-testid="select-floating-orb-corner"
+                  >
+                    <option value="bottom_right">Bottom Right</option>
+                    <option value="bottom_left">Bottom Left</option>
+                    <option value="top_right">Top Right</option>
+                    <option value="top_left">Top Left</option>
+                    {settings?.floating_orb_corner === 'custom' && (
+                      <option value="custom">Custom (Dragged)</option>
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    className="refresh-btn"
+                    onClick={async () => {
+                      const res = await apiClient.resetFloatingOrbPosition();
+                      if (res.ok && res.data) {
+                        setVoiceStatus(res.data);
+                        setFeedbackMsg({ type: 'success', text: 'Floating orb position reset to bottom right.' });
+                      }
+                    }}
+                    disabled={!isBackendConnected || isSaving}
+                    data-testid="btn-floating-orb-reset-position"
+                  >
+                    <RotateCcw size={13} />
+                    <span>Reset Position</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1412,6 +1631,37 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       </div>
                     )}
                   </div>
+                </div>
+              )}
+
+              {updateStatus?.install_notification?.kind === 'success' && (
+                <div className="settings-feedback-banner success" role="status">
+                  <CheckCircle2 size={16} />
+                  <div style={{ flex: 1 }}>
+                    <strong>
+                      Updated to VoxPilot v
+                      {updateStatus.install_notification.installed_version ||
+                        updateStatus.installed_version}
+                    </strong>
+                    <div style={{ fontSize: '12px', opacity: 0.9, marginTop: '2px' }}>
+                      {updateStatus.install_notification.message}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="refresh-btn"
+                    onClick={async () => {
+                      const res = await apiClient.acknowledgeUpdateResult(
+                        updateStatus.install_notification?.session_id || undefined
+                      );
+                      if (res.ok && res.data) {
+                        setUpdateStatus(res.data);
+                      }
+                    }}
+                  >
+                    <X size={13} />
+                    <span>Dismiss</span>
+                  </button>
                 </div>
               )}
 

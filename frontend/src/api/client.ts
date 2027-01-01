@@ -713,10 +713,14 @@ class ApiClient {
     );
   }
 
-  public async setFloatingOrbPanel(expanded: boolean): Promise<ApiResponse<{ expanded: boolean }>> {
-    return this.request<{ expanded: boolean }>(
+  public async setFloatingOrbPanel(
+    expanded: boolean,
+    persist?: boolean
+  ): Promise<ApiResponse<{ expanded: boolean; mode?: string }>> {
+    const payload = persist === undefined ? { expanded } : { expanded, persist };
+    return this.request<{ expanded: boolean; mode?: string }>(
       '/agent/voice/orb/panel',
-      { method: 'POST', body: JSON.stringify({ expanded }) },
+      { method: 'POST', body: JSON.stringify(payload) },
       5000
     );
   }
@@ -729,6 +733,55 @@ class ApiClient {
     return this.request<VoiceStatusResponse>(
       '/agent/voice/orb/position',
       { method: 'POST', body: JSON.stringify(payload) },
+      8000
+    );
+  }
+
+  public async startFloatingOrbDrag(): Promise<
+    ApiResponse<{ dragging: boolean; x: number | null; y: number | null }>
+  > {
+    return this.request<{ dragging: boolean; x: number | null; y: number | null }>(
+      '/agent/voice/orb/drag/start',
+      { method: 'POST' },
+      5000
+    );
+  }
+
+  public async moveFloatingOrbDrag(
+    x: number,
+    y: number
+  ): Promise<ApiResponse<{ x: number; y: number; monitor_index: number; recovered: boolean }>> {
+    return this.request<{ x: number; y: number; monitor_index: number; recovered: boolean }>(
+      '/agent/voice/orb/drag/move',
+      { method: 'POST', body: JSON.stringify({ x, y }) },
+      5000
+    );
+  }
+
+  public async endFloatingOrbDrag(coords?: {
+    x?: number;
+    y?: number;
+  }): Promise<
+    ApiResponse<{
+      x: number | null;
+      y: number | null;
+      corner: string;
+      snapped: boolean;
+      recovered: boolean;
+      monitor_index: number;
+    }>
+  > {
+    return this.request(
+      '/agent/voice/orb/drag/end',
+      { method: 'POST', body: JSON.stringify(coords ?? {}) },
+      8000
+    );
+  }
+
+  public async resetFloatingOrbPosition(): Promise<ApiResponse<VoiceStatusResponse>> {
+    return this.request<VoiceStatusResponse>(
+      '/agent/voice/orb/reset-position',
+      { method: 'POST' },
       8000
     );
   }
@@ -901,6 +954,22 @@ class ApiClient {
         }),
       },
       15000
+    );
+  }
+
+  /**
+   * Acknowledge and dismiss a post-update success or failure notification: POST /api/updates/acknowledge-result
+   */
+  public async acknowledgeUpdateResult(
+    sessionId?: string
+  ): Promise<ApiResponse<UpdateStatusResponse>> {
+    return this.request<UpdateStatusResponse>(
+      '/api/updates/acknowledge-result',
+      {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sessionId ?? null }),
+      },
+      8000
     );
   }
 

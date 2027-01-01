@@ -194,7 +194,20 @@ export interface AuditExportResponse {
 /**
  * Voice Mode & Customizable Global Shortcut Types
  */
-export type VoicePhase = 'idle' | 'listening' | 'transcribing' | 'processing' | 'speaking' | 'interrupted' | 'error';
+export type VoicePhase =
+  | 'idle'
+  | 'starting'
+  | 'listening'
+  | 'transcribing'
+  | 'processing'
+  | 'planning'
+  | 'executing'
+  | 'speaking'
+  | 'interrupted'
+  | 'error';
+
+export type FloatingOrbMode = 'compact' | 'expanded';
+export type FloatingOrbIntensity = 'subtle' | 'balanced' | 'expressive';
 
 export interface VoiceSettings {
   shortcut_enabled: boolean;
@@ -212,6 +225,13 @@ export interface VoiceSettings {
   floating_orb_x?: number | null;
   floating_orb_y?: number | null;
   floating_orb_animations?: boolean;
+  floating_orb_snap_to_edge?: boolean;
+  floating_orb_opacity?: number;
+  floating_orb_default_mode?: FloatingOrbMode;
+  floating_orb_dynamic_enabled?: boolean;
+  floating_orb_live_visualization?: boolean;
+  floating_orb_animation_intensity?: FloatingOrbIntensity;
+  floating_orb_respect_reduced_motion?: boolean;
 }
 
 export interface VoiceShortcutStatus {
@@ -285,6 +305,7 @@ export interface VoiceStatusResponse {
   is_active: boolean;
   phase: VoicePhase;
   is_recording: boolean;
+  is_speaking?: boolean;
   is_ptt_active?: boolean;
   audio_telemetry?: VoiceAudioTelemetry;
   wake_word_enabled?: boolean;
@@ -423,6 +444,18 @@ export interface UpdateInstallResult {
   error: string | null;
 }
 
+export interface UpdateInstallNotification {
+  kind: 'success' | 'failed';
+  session_id?: string | null;
+  previous_version?: string | null;
+  target_version?: string | null;
+  installed_version?: string | null;
+  message: string;
+  recovery_hint?: string | null;
+  diagnostic_log?: string | null;
+  completed_at?: string | null;
+}
+
 export interface UpdateStatusResponse {
   state: UpdateLifecycleState;
   installed_version: string;
@@ -437,6 +470,7 @@ export interface UpdateStatusResponse {
   release: UpdateReleaseInfo | null;
   download: UpdateDownloadInfo;
   last_install_result: UpdateInstallResult | null;
+  install_notification?: UpdateInstallNotification | null;
   status_message: string;
   error_code: string | null;
   error_message: string | null;
@@ -449,6 +483,7 @@ export interface UpdateSettings {
   last_checked_at: string | null;
   last_available_version: string | null;
   dismissed_version: string | null;
+  acknowledged_install_session_id?: string | null;
   auto_install_enabled: boolean;
 }
 

@@ -899,6 +899,13 @@ class VoiceConfigUpdateRequest(BaseModel):
     floating_orb_x: Optional[int] = Field(None, description="Optional custom X screen coordinate for the floating orb.")
     floating_orb_y: Optional[int] = Field(None, description="Optional custom Y screen coordinate for the floating orb.")
     floating_orb_animations: Optional[bool] = Field(None, description="Enable or disable floating orb animations.")
+    floating_orb_snap_to_edge: Optional[bool] = Field(None, description="Snap floating orb to nearest screen edge after dragging.")
+    floating_orb_opacity: Optional[float] = Field(None, ge=0.55, le=1.0, description="Floating orb window opacity (0.55 to 1.0).")
+    floating_orb_default_mode: Optional[str] = Field(None, description="Preferred orb mode: 'compact' or 'expanded'.")
+    floating_orb_dynamic_enabled: Optional[bool] = Field(None, description="Enable dynamic AI state glow/animations on the floating orb.")
+    floating_orb_live_visualization: Optional[bool] = Field(None, description="Enable live RMS/FFT voice waveform visualization.")
+    floating_orb_animation_intensity: Optional[str] = Field(None, description="Orb animation intensity: 'subtle', 'balanced', or 'expressive'.")
+    floating_orb_respect_reduced_motion: Optional[bool] = Field(None, description="Respect operating system reduced-motion setting.")
 
 
 class VoiceShortcutUpdateRequest(BaseModel):
@@ -1097,12 +1104,23 @@ async def list_piper_voices_endpoint():
 
 class OrbPanelRequest(BaseModel):
     expanded: bool = Field(..., description="Whether the compact floating orb status panel is expanded.")
+    persist: bool = Field(True, description="Whether to persist the chosen compact/expanded preference.")
 
 
 class OrbPositionRequest(BaseModel):
     corner: Optional[str] = Field(None, description="Screen corner (top_left, top_right, bottom_left, bottom_right, custom).")
     x: Optional[int] = Field(None, description="Optional custom X coordinate.")
     y: Optional[int] = Field(None, description="Optional custom Y coordinate.")
+
+
+class OrbDragMoveRequest(BaseModel):
+    x: int = Field(..., description="Target X coordinate in physical screen pixels.")
+    y: int = Field(..., description="Target Y coordinate in physical screen pixels.")
+
+
+class OrbDragEndRequest(BaseModel):
+    x: Optional[int] = Field(None, description="Optional final X coordinate in physical screen pixels.")
+    y: Optional[int] = Field(None, description="Optional final Y coordinate in physical screen pixels.")
 
 
 @router.post("/voice/orb/show")
@@ -1135,13 +1153,117 @@ async def set_floating_orb_panel_endpoint(
     from backend.desktop.shell import get_shared_desktop_controller
 
     voice_service = get_shared_voice_service()
+    if req.persist:
+        mode = "expanded" if req.expanded else "compact"
+        await anyio.to_thread.run_sync(
+            functools.partial(voice_service.update_config, {"floating_orb_default_mode": mode})
+        )
     desktop = get_shared_desktop_controller()
     if desktop is not None:
         desktop.orb_controller.set_panel_expanded(
             req.expanded,
             voice_service.settings_manager.get_settings(),
         )
-    return {"expanded": req.expanded}
+    return {"expanded": req.expanded, "mode": "expanded" if req.expanded else "compact"}
+
+
+@router.post("/voice/orb/drag/start")
+async def start_floating_orb_drag_endpoint(http_request: Request):
+    """Begin native Win32 dragging anchored at the current cursor grab offset."""
+    _verify_trusted_request(http_request)
+    from backend.desktop.shell import get_shared_desktop_controller
+
+    voice_service = get_shared_voice_service()
+    desktop = get_shared_desktop_controller()
+    if desktop is None:
+        return {"dragging": False, "x": None, "y": None}
+    return desktop.orb_controller.begin_drag(voice_service.settings_manager.get_settings())
+
+
+@router.post("/voice/orb/drag/move")
+async def move_floating_orb_drag_endpoint(
+    http_request: Request,
+    req: OrbDragMoveRequest,
+):
+    """Move the floating orb window during drag without stealing focus."""
+    _verify_trusted_request(http_request)
+    from backend.desktop.shell import get_shared_desktop_controller
+
+    voice_service = get_shared_voice_service()
+    desktop = get_shared_desktop_controller()
+    if desktop is None:
+        return {"x": req.x, "y": req.y, "monitor_index": 0, "recovered": False}
+    return desktop.orb_controller.move_drag(req.x, req.y, voice_service.settings_manager.get_settings())
+
+
+@router.post("/voice/orb/drag/end")
+async def end_floating_orb_drag_endpoint(
+    http_request: Request,
+    req: Optional[OrbDragEndRequest] = None,
+):
+    """Finalize native drag, apply optional edge snapping, and persist position."""
+    _verify_trusted_request(http_request)
+    from backend.desktop.shell import get_shared_desktop_controller
+
+    voice_service = get_shared_voice_service()
+    desktop = get_shared_desktop_controller()
+    body = req or OrbDragEndRequest()
+    if desktop is not None:
+        result = await anyio.to_thread.run_sync(
+            functools.partial(
+                desktop.orb_controller.end_drag,
+                voice_service.settings_manager.get_settings(),
+                body.x,
+                body.y,
+            )
+        )
+        await anyio.to_thread.run_sync(
+            functools.partial(
+                voice_service.update_config,
+                {
+                    "floating_orb_corner": "custom",
+                    "floating_orb_x": int(result["x"]),
+                    "floating_orb_y": int(result["y"]),
+                },
+            )
+        )
+        return result
+    if body.x is not None and body.y is not None:
+        await anyio.to_thread.run_sync(
+            functools.partial(
+                voice_service.update_config,
+                {
+                    "floating_orb_corner": "custom",
+                    "floating_orb_x": int(body.x),
+                    "floating_orb_y": int(body.y),
+                },
+            )
+        )
+        return {"x": int(body.x), "y": int(body.y), "corner": "custom", "snapped": False, "recovered": False, "monitor_index": 0}
+    return {"x": None, "y": None, "corner": "custom", "snapped": False, "recovered": False, "monitor_index": 0}
+
+
+@router.post("/voice/orb/reset-position")
+async def reset_floating_orb_position_endpoint(http_request: Request):
+    """Reset the floating orb to its default primary monitor bottom-right position."""
+    _verify_trusted_request(http_request)
+    from backend.desktop.shell import get_shared_desktop_controller
+
+    voice_service = get_shared_voice_service()
+    desktop = get_shared_desktop_controller()
+    status_payload = await anyio.to_thread.run_sync(
+        functools.partial(
+            voice_service.update_config,
+            {
+                "floating_orb_corner": "bottom_right",
+                "floating_orb_x": None,
+                "floating_orb_y": None,
+            },
+        )
+    )
+    if desktop is not None:
+        desktop.orb_controller.reset_position(voice_service.settings_manager.get_settings())
+    return status_payload
 
 
 @router.post("/voice/orb/position")

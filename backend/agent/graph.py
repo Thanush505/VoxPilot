@@ -180,6 +180,18 @@ class VoxPilotAgent:
     # Graph Node 2: Plan Generation
     # ==========================================================================
 
+    @staticmethod
+    def _emit_voice_phase(phase: str) -> None:
+        """Emit live LangGraph planning/executing state to an already-active VoiceService."""
+        try:
+            from backend.voice import voice_service as _vs_mod
+
+            svc = getattr(_vs_mod, "_SHARED_VOICE_SERVICE", None)
+            if svc is not None and svc.is_active:
+                svc.set_phase(phase)
+        except Exception:
+            pass
+
     def create_plan(self, state: VoxPilotState) -> Dict[str, Any]:
         """Transform classified intent and user request into an ordered action plan."""
         manager = get_shared_emergency_stop_manager()
@@ -196,6 +208,8 @@ class VoxPilotAgent:
 
         if state.get("error") or state.get("execution_status") in ("failed", "cancelled"):
             return {}
+
+        self._emit_voice_phase("planning")
 
         user_input = state.get("user_input", "")
         intent = state.get("intent", "unknown")
@@ -404,6 +418,7 @@ class VoxPilotAgent:
         if current_idx >= len(plan):
             return {"execution_status": "completed"}
 
+        self._emit_voice_phase("executing")
         step = plan[current_idx]
         action = step.get("action", "")
 

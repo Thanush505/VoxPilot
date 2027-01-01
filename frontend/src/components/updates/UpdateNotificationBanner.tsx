@@ -30,6 +30,8 @@ export const UpdateNotificationBanner: React.FC<UpdateNotificationBannerProps> =
   const [relaunchAfterUpdate, setRelaunchAfterUpdate] = useState<boolean>(true);
   const [isActionPending, setIsActionPending] = useState<boolean>(false);
   const [localDismissed, setLocalDismissed] = useState<boolean>(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [ackDismissedSessionId, setAckDismissedSessionId] = useState<string | null>(null);
 
   const fetchUpdateStatus = useCallback(async () => {
     if (!isBackendConnected) return;
@@ -70,11 +72,14 @@ export const UpdateNotificationBanner: React.FC<UpdateNotificationBannerProps> =
   }, [isBackendConnected, updateStatus]);
 
   const handleUpdateNow = async () => {
+    setActionError(null);
     setIsActionPending(true);
     try {
       const res = await apiClient.startUpdateDownload(true);
       if (res.ok && res.data) {
         setUpdateStatus(res.data);
+      } else {
+        setActionError(res.error || 'Failed to start installer download.');
       }
     } finally {
       setIsActionPending(false);
@@ -82,11 +87,14 @@ export const UpdateNotificationBanner: React.FC<UpdateNotificationBannerProps> =
   };
 
   const handleCancelDownload = async () => {
+    setActionError(null);
     setIsActionPending(true);
     try {
       const res = await apiClient.cancelUpdateDownload();
       if (res.ok && res.data) {
         setUpdateStatus(res.data);
+      } else {
+        setActionError(res.error || 'Failed to cancel installer download.');
       }
     } finally {
       setIsActionPending(false);
@@ -101,48 +109,181 @@ export const UpdateNotificationBanner: React.FC<UpdateNotificationBannerProps> =
     }
   };
 
+  const handleAcknowledgeInstallResult = async (sessionId?: string | null) => {
+    setActionError(null);
+    if (sessionId) {
+      setAckDismissedSessionId(sessionId);
+    }
+    const res = await apiClient.acknowledgeUpdateResult(sessionId || undefined);
+    if (res.ok && res.data) {
+      setUpdateStatus(res.data);
+    }
+  };
+
   const handleConfirmInstall = async () => {
+    setActionError(null);
     setIsActionPending(true);
     try {
       const res = await apiClient.installUpdate(true, relaunchAfterUpdate, true);
       if (res.ok && res.data) {
         setUpdateStatus(res.data);
         setShowConfirmInstallModal(false);
+      } else {
+        setActionError(res.error || 'Failed to launch external Windows updater.');
       }
     } finally {
       setIsActionPending(false);
     }
   };
 
-  if (!updateStatus || localDismissed || updateStatus.notification_dismissed) {
+  if (!updateStatus) {
     return null;
   }
 
-  const shouldRenderBanner =
-    updateStatus.update_available ||
-    updateStatus.state === 'downloading' ||
-    updateStatus.state === 'verifying' ||
-    updateStatus.state === 'ready_to_install' ||
-    updateStatus.state === 'installing';
+  const installNotification = updateStatus.install_notification;
+  const showInstallNotification =
+    Boolean(installNotification) &&
+    installNotification?.session_id !== ackDismissedSessionId;
 
-  if (!shouldRenderBanner) {
+  const isFailedState = updateStatus.state === 'failed';
+  const showActiveUpdateBanner =
+    !localDismissed &&
+    !updateStatus.notification_dismissed &&
+    (updateStatus.update_available ||
+      updateStatus.state === 'downloading' ||
+      updateStatus.state === 'verifying' ||
+      updateStatus.state === 'ready_to_install' ||
+      updateStatus.state === 'installing' ||
+      isFailedState);
+
+  if (!showActiveUpdateBanner && !showInstallNotification && !actionError) {
     return null;
   }
 
   const release = updateStatus.release;
   const dl = updateStatus.download;
 
+  // Render post-update success banner when newly installed version matches verified result
+  if (!showActiveUpdateBanner && showInstallNotification && installNotification?.kind === 'success') {
+    return (
+      <div
+        className="update-notification-banner state-updated_success"
+        role="status"
+        aria-label="Update Completed Notification"
+      >
+        <div className="update-banner-main">
+          <div className="update-banner-info">
+            <div className="update-banner-icon">
+              <CheckCircle2 size={18} />
+            </div>
+            <div className="update-banner-text">
+              <div className="update-banner-headline">
+                <strong>VoxPilot Updated to v{installNotification.installed_version || updateStatus.installed_version}</strong>
+                {installNotification.previous_version && (
+                  <span className="update-version-pill">
+                    v{installNotification.previous_version} &rarr; v{installNotification.installed_version || installNotification.target_version}
+                  </span>
+                )}
+              </div>
+              <div className="update-banner-subtext">
+                <span>{installNotification.message}</span>
+              </div>
+            </div>
+          </div>
+          <div className="update-banner-actions">
+            {onOpenSettings && (
+              <button type="button" className="refresh-btn" onClick={onOpenSettings}>
+                <span>Update Details</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="refresh-btn"
+              onClick={() => handleAcknowledgeInstallResult(installNotification.session_id)}
+              title="Dismiss update notification"
+            >
+              <X size={14} />
+              <span>Dismiss</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Render failed update banner when a previous install failed (and no active download/install banner is shown)
+  if (
+    !showActiveUpdateBanner &&
+    showInstallNotification &&
+    installNotification?.kind === 'failed'
+  ) {
+    return (
+      <div
+        className="update-notification-banner state-failed"
+        role="alert"
+        aria-label="Update Failed Notification"
+      >
+        <div className="update-banner-main">
+          <div className="update-banner-info">
+            <div className="update-banner-icon">
+              <AlertTriangle size={18} />
+            </div>
+            <div className="update-banner-text">
+              <div className="update-banner-headline">
+                <strong>Update to v{installNotification.target_version || 'new version'} Failed</strong>
+                <span className="update-version-pill">
+                  Still on v{updateStatus.installed_version}
+                </span>
+              </div>
+              <div className="update-banner-subtext">
+                <span>{installNotification.message}</span>
+                {installNotification.recovery_hint && (
+                  <div style={{ marginTop: '4px', opacity: 0.9 }}>
+                    {installNotification.recovery_hint}
+                  </div>
+                )}
+                {installNotification.diagnostic_log && (
+                  <div style={{ marginTop: '4px', fontSize: '11px', opacity: 0.85 }}>
+                    Log: <code>{installNotification.diagnostic_log}</code>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+          <div className="update-banner-actions">
+            {onOpenSettings && (
+              <button type="button" className="refresh-btn" onClick={onOpenSettings}>
+                <span>Open Update Settings</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="refresh-btn"
+              onClick={() => handleAcknowledgeInstallResult(installNotification.session_id)}
+              title="Dismiss failed update notification"
+            >
+              <X size={14} />
+              <span>Dismiss</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <>
       <div
         className={`update-notification-banner state-${updateStatus.state}`}
-        role="region"
+        role={isFailedState || actionError ? 'alert' : 'region'}
         aria-label="Software Update Notification"
       >
         <div className="update-banner-main">
           <div className="update-banner-info">
             <div className="update-banner-icon">
-              {updateStatus.state === 'ready_to_install' ? (
+              {isFailedState || actionError ? (
+                <AlertTriangle size={18} />
+              ) : updateStatus.state === 'ready_to_install' ? (
                 <ShieldCheck size={18} />
               ) : updateStatus.state === 'downloading' || updateStatus.state === 'verifying' ? (
                 <RefreshCw size={18} className="animate-spin" />
@@ -154,11 +295,15 @@ export const UpdateNotificationBanner: React.FC<UpdateNotificationBannerProps> =
             <div className="update-banner-text">
               <div className="update-banner-headline">
                 <strong>
-                  {release?.title || `VoxPilot v${updateStatus.latest_version} Available`}
+                  {isFailedState
+                    ? `Update Error${updateStatus.latest_version ? ` (v${updateStatus.latest_version})` : ''}`
+                    : release?.title || `VoxPilot v${updateStatus.latest_version} Available`}
                 </strong>
-                <span className="update-version-pill">
-                  v{updateStatus.installed_version} &rarr; v{updateStatus.latest_version}
-                </span>
+                {updateStatus.latest_version && (
+                  <span className="update-version-pill">
+                    v{updateStatus.installed_version} &rarr; v{updateStatus.latest_version}
+                  </span>
+                )}
                 {release?.published_at && (
                   <span className="update-date-pill">
                     <Clock size={12} />
@@ -168,28 +313,32 @@ export const UpdateNotificationBanner: React.FC<UpdateNotificationBannerProps> =
               </div>
 
               <div className="update-banner-subtext">
-                {updateStatus.state === 'downloading' && (
+                {actionError && <span>{actionError}</span>}
+                {!actionError && isFailedState && (
+                  <span>{updateStatus.error_message || updateStatus.status_message}</span>
+                )}
+                {!actionError && updateStatus.state === 'downloading' && (
                   <span>
                     Downloading official installer ({formatBytes(dl.downloaded_bytes)} /{' '}
                     {formatBytes(dl.total_bytes || release?.installer_size_bytes)} &bull;{' '}
                     {dl.progress_pct}%)
                   </span>
                 )}
-                {updateStatus.state === 'verifying' && (
+                {!actionError && updateStatus.state === 'verifying' && (
                   <span>Verifying installer SHA-256 checksum and package integrity...</span>
                 )}
-                {updateStatus.state === 'ready_to_install' && (
+                {!actionError && updateStatus.state === 'ready_to_install' && (
                   <span>
                     SHA-256 integrity verified ({dl.computed_sha256?.slice(0, 12)}...). Ready to
                     install after your confirmation.
                   </span>
                 )}
-                {updateStatus.state === 'installing' && (
+                {!actionError && updateStatus.state === 'installing' && (
                   <span>
-                    Launching external Windows updater. VoxPilot will close and upgrade...
+                    External Windows updater confirmed startup. VoxPilot will close and upgrade...
                   </span>
                 )}
-                {updateStatus.state === 'update_available' && (
+                {!actionError && updateStatus.state === 'update_available' && (
                   <span>
                     A newer official release of VoxPilot is available for download (
                     {formatBytes(release?.installer_size_bytes)}).
@@ -338,6 +487,13 @@ export const UpdateNotificationBanner: React.FC<UpdateNotificationBannerProps> =
                   verified Windows installer can upgrade the application files safely.
                 </span>
               </div>
+
+              {actionError && (
+                <div className="panel-error-alert" style={{ marginBottom: '12px' }} role="alert">
+                  <AlertTriangle size={16} />
+                  <span>{actionError}</span>
+                </div>
+              )}
 
               <div className="update-confirm-details">
                 <div>

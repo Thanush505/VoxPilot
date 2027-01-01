@@ -3409,8 +3409,23 @@
   gap: 10px;
 }
 
-.update-notification-banner.state-ready_to_install {
+.update-notification-banner.state-ready_to_install,
+.update-notification-banner.state-updated_success {
   border-color: var(--status-success-border);
+}
+
+.update-notification-banner.state-updated_success .update-banner-icon {
+  background-color: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+}
+
+.update-notification-banner.state-failed {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.update-notification-banner.state-failed .update-banner-icon {
+  background-color: rgba(239, 68, 68, 0.16);
+  color: #f87171;
 }
 
 .update-banner-main {

@@ -22,7 +22,9 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from backend.version import is_newer_version, try_parse_semver
 
 
 def compute_file_sha256(file_path: Path) -> str:
@@ -135,10 +137,34 @@ def verify_executable_in_install_dir(exe_path: Path, install_dir: Optional[Path]
         return False
 
 
+def check_install_dir_writable(install_dir: Path) -> Tuple[bool, str]:
+    """Verify write access to install_dir (or its nearest existing parent) before upgrading."""
+    try:
+        probe_dir = install_dir.resolve()
+        while not probe_dir.exists():
+            parent = probe_dir.parent
+            if parent == probe_dir:
+                return False, f"No accessible parent directory exists for {install_dir}."
+            probe_dir = parent
+        if not probe_dir.is_dir():
+            return False, f"Installation target path is not a directory: {probe_dir}"
+        probe_file = probe_dir / f".voxpilot_update_write_test_{uuid.uuid4().hex[:8]}"
+        probe_file.write_text("ok", encoding="utf-8")
+        try:
+            probe_file.unlink()
+        except Exception:
+            pass
+        return True, ""
+    except PermissionError as exc:
+        return False, f"Insufficient permissions to write to {install_dir}: {exc}"
+    except OSError as exc:
+        return False, f"Cannot write to installation directory {install_dir}: {exc}"
+
+
 def verify_backend_health(
     health_url: str,
     expected_version: str,
-    timeout_seconds: float = 25.0,
+    timeout_seconds: float = 90.0,
     poll_interval: float = 0.5,
 ) -> Dict[str, Any]:
     """Poll the relaunched backend /health endpoint until it reports expected_version."""
@@ -184,13 +210,15 @@ def build_inno_setup_command(
     log_file: Optional[Path] = None,
     extra_args: Optional[List[str]] = None,
 ) -> List[str]:
-    """Build the command line for launching the verified Inno Setup installer."""
+    """Build the command line for launching the verified Inno Setup installer in silent upgrade mode."""
     cmd = [
         str(installer_path),
         "/SP-",
-        "/SILENT",
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
         "/NORESTART",
         "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
     ]
     if install_dir is not None:
         cmd.append(f"/DIR={install_dir}")
@@ -217,7 +245,7 @@ def execute_external_update(
     previous_version: str = "",
     logs_dir: Optional[Path] = None,
     health_url: Optional[str] = None,
-    health_timeout: float = 25.0,
+    health_timeout: float = 90.0,
 ) -> Dict[str, Any]:
     """Perform the complete external updater workflow and record the outcome."""
     started_at = datetime.now(timezone.utc).isoformat()
@@ -331,6 +359,35 @@ def execute_external_update(
         )
     _log(f"SHA-256 verified: {actual_sha256}")
 
+    # 1b. Verify target version is strictly newer than previous_version when both are provided
+    if previous_version and expected_version:
+        prev_parsed = try_parse_semver(previous_version)
+        target_parsed = try_parse_semver(expected_version)
+        if prev_parsed is not None and target_parsed is not None:
+            if not is_newer_version(prev_parsed.normalized, target_parsed.normalized, allow_prerelease=True):
+                return _fail(
+                    -12,
+                    f"Refusing to install: target version v{target_parsed.normalized} is not newer than "
+                    f"installed version v{prev_parsed.normalized}.",
+                    verified_sha=actual_sha256,
+                    recovery_hint="Check Settings -> Updates for a newer official release.",
+                )
+
+    # 1c. Verify write permissions on the target installation directory before closing/upgrading
+    if install_dir is not None:
+        writable, perm_err = check_install_dir_writable(install_dir)
+        if not writable:
+            return _fail(
+                -8,
+                f"Insufficient permissions for installation directory: {perm_err}",
+                verified_sha=actual_sha256,
+                recovery_hint=(
+                    f"Grant write permission to {install_dir} or run the verified installer "
+                    f"({installer_path}) with appropriate privileges. Your existing installation "
+                    "and user data in %LOCALAPPDATA%\\VoxPilot were preserved."
+                ),
+            )
+
     # 2. Wait for main VoxPilot process to exit cleanly
     if wait_pid > 0:
         _log(f"Waiting up to {wait_timeout}s for PID {wait_pid} to exit...")
@@ -370,6 +427,17 @@ def execute_external_update(
             -5,
             f"Installer timed out after {installer_timeout} seconds.",
             verified_sha=actual_sha256,
+        )
+    except (PermissionError, OSError) as exc:
+        return _fail(
+            -10,
+            f"Installer failed to start: {exc}",
+            verified_sha=actual_sha256,
+            recovery_hint=(
+                "The installer executable could not be started. Verify antivirus/permissions "
+                f"settings and try running {installer_path} manually. Your previous installation "
+                "and user data in %LOCALAPPDATA%\\VoxPilot were preserved."
+            ),
         )
     except Exception as exc:
         return _fail(-5, f"Failed to execute installer: {exc}", verified_sha=actual_sha256)
@@ -433,11 +501,15 @@ def execute_external_update(
         except Exception as exc:
             relaunch_error = str(exc)
             return _fail(
-                -8,
+                -11,
                 f"Update installed and verified v{verified_version}, but failed to relaunch {relaunch_exe}: {relaunch_error}",
                 installed_ver=verified_version,
                 verified_sha=actual_sha256,
                 restart_result="failed",
+                recovery_hint=(
+                    f"VoxPilot v{verified_version} was installed, but automatic restart failed. "
+                    f"Launch VoxPilot manually from {relaunch_exe}."
+                ),
             )
 
         if health_url:
@@ -504,7 +576,7 @@ def generate_powershell_updater_script(
     logs_dir: Optional[Path] = None,
     health_url: str = "",
     installer_timeout_seconds: int = 300,
-    health_timeout_seconds: int = 25,
+    health_timeout_seconds: int = 90,
 ) -> Path:
     """Write a detached PowerShell updater script into %LOCALAPPDATA%\\VoxPilot\\updates.
 
@@ -518,6 +590,7 @@ def generate_powershell_updater_script(
     log_file = result_file.parent / "installer_execution.log"
     runner_log = result_file.parent / "updater_runner.log"
     session_log = active_logs_dir / f"update_{active_session_id}.log"
+    ack_file = result_file.parent / f"updater_started_{active_session_id}.ack"
     relaunch_flag = "$true" if relaunch else "$false"
 
     ps_content = f"""# VoxPilot Detached Windows Updater Helper
@@ -532,6 +605,7 @@ $ResultFile = '{str(result_file).replace("'", "''")}'
 $LogFile = '{str(log_file).replace("'", "''")}'
 $RunnerLog = '{str(runner_log).replace("'", "''")}'
 $SessionLog = '{str(session_log).replace("'", "''")}'
+$AckFile = '{str(ack_file).replace("'", "''")}'
 $WaitPid = {int(wait_pid)}
 $InstallDir = '{str(install_dir).replace("'", "''")}'
 $RelaunchExe = '{str(relaunch_exe).replace("'", "''")}'
@@ -553,12 +627,13 @@ function Write-RunnerLog($Message) {{
 }}
 
 function Write-UpdateResult($Status, $ExitCode, $Relaunched, $ErrorMsg, $InstalledVer = $null, $RestartResult = "not_attempted", $RecoveryHint = $null) {{
+    $exitCodeValue = if ($null -ne $ExitCode -and "$ExitCode" -ne "") {{ [int]$ExitCode }} else {{ $null }}
     $payload = @{{
         status = $Status
         session_id = $SessionId
         previous_version = if ($PreviousVersion) {{ $PreviousVersion }} else {{ $null }}
         target_version = $TargetVersion
-        installed_version = $InstalledVer
+        installed_version = if ($InstalledVer) {{ $InstalledVer }} else {{ $null }}
         installer_filename = $InstallerFilename
         installer_path = $InstallerPath
         expected_sha256 = $ExpectedSha256
@@ -572,27 +647,53 @@ function Write-UpdateResult($Status, $ExitCode, $Relaunched, $ErrorMsg, $Install
         session_log = $SessionLog
         started_at = $StartedAt
         completed_at = (Get-Date).ToUniversalTime().ToString("o")
-        exit_code = $ExitCode
+        exit_code = $exitCodeValue
         relaunch_requested = $Relaunch
         relaunched = $Relaunched
         restart_result = $RestartResult
         backend_health = $BackendHealthObj
-        recovery_hint = $RecoveryHint
-        error = $ErrorMsg
+        recovery_hint = if ($RecoveryHint) {{ $RecoveryHint }} else {{ $null }}
+        error = if ($ErrorMsg) {{ $ErrorMsg }} else {{ $null }}
     }} | ConvertTo-Json -Depth 5
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($ResultFile, $payload, $utf8NoBom)
 }}
 
 function Get-LingeringInstallProcesses {{
-    param([string]$TargetDir)
-    $normalized = $TargetDir.TrimEnd('\\').ToLowerInvariant()
+    param([string]$TargetDir, [int]$ParentWaitPid = 0, [string]$SkipExePath = "")
+    $normalized = $TargetDir.TrimEnd('\\').ToLowerInvariant() + "\\"
+    $skipNorm = if ($SkipExePath) {{ $SkipExePath.ToLowerInvariant() }} else {{ "" }}
     try {{
-        return @(Get-CimInstance Win32_Process -Filter "Name = 'VoxPilot.exe'" -ErrorAction SilentlyContinue | Where-Object {{
-            $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($normalized)
+        return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{
+            if ($_.ProcessId -eq $PID) {{ return $false }}
+            $exe = if ($_.ExecutablePath) {{ $_.ExecutablePath.ToLowerInvariant() }} else {{ "" }}
+            if ($skipNorm -and $exe -eq $skipNorm) {{ return $false }}
+            if ($exe -and $exe.StartsWith($normalized)) {{ return $true }}
+            if ($ParentWaitPid -gt 0 -and $_.ParentProcessId -eq $ParentWaitPid) {{ return $true }}
+            return $false
         }})
     }} catch {{
         return @()
+    }}
+}}
+
+function Test-InstallDirWritable {{
+    param([string]$TargetDir)
+    try {{
+        $probeDir = [System.IO.Path]::GetFullPath($TargetDir)
+        while (-not (Test-Path -LiteralPath $probeDir)) {{
+            $parent = [System.IO.Path]::GetDirectoryName($probeDir)
+            if (-not $parent -or $parent -eq $probeDir) {{
+                return @{{ ok = $false; error = "No accessible parent directory for $TargetDir" }}
+            }}
+            $probeDir = $parent
+        }}
+        $probeFile = Join-Path $probeDir (".voxpilot_update_write_test_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+        [System.IO.File]::WriteAllText($probeFile, "ok")
+        Remove-Item -LiteralPath $probeFile -Force -ErrorAction SilentlyContinue
+        return @{{ ok = $true; error = $null }}
+    }} catch {{
+        return @{{ ok = $false; error = $_.Exception.Message }}
     }}
 }}
 
@@ -616,15 +717,24 @@ function Resolve-InstalledVersion {{
     return $null
 }}
 
+function Remove-PyInstallerEnvVars {{
+    foreach ($varName in @("_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL", "_PYI_SPLASH_IPC", "PYTHONHOME", "PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY")) {{
+        Remove-Item -Path ("Env:" + $varName) -ErrorAction SilentlyContinue
+    }}
+}}
+
 $DefaultRecovery = "Your previous installation and user data in %LOCALAPPDATA%\\VoxPilot were preserved. Close any running VoxPilot windows and run $InstallerPath manually, or review $SessionLog."
 
 try {{
-    Write-RunnerLog "Update session $SessionId started. Previous=$PreviousVersion Target=$TargetVersion WaitPid=$WaitPid InstallDir=$InstallDir"
+    # Immediate startup handshake so the running VoxPilot process knows the detached updater is alive
+    $utf8NoBomInit = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($AckFile, "$PID|$SessionId|$StartedAt", $utf8NoBomInit)
+    Write-RunnerLog "Update session $SessionId started. PID=$PID Previous=$PreviousVersion Target=$TargetVersion WaitPid=$WaitPid InstallDir=$InstallDir"
     Write-UpdateResult "installing" $null $false $null $null "pending" $null
 
     if (-not (Test-Path -LiteralPath $InstallerPath)) {{
         Write-RunnerLog "ERROR: Installer not found at $InstallerPath"
-        Write-UpdateResult "failed" -1 $false "Installer file not found at $InstallerPath." $null "not_attempted" $DefaultRecovery
+        Write-UpdateResult "failed" (-1) $false "Installer file not found at $InstallerPath." $null "not_attempted" $DefaultRecovery
         exit 1
     }}
 
@@ -632,26 +742,26 @@ try {{
     $VerifiedSha256 = $hashObj.Hash.ToLowerInvariant()
     if ($VerifiedSha256 -ne $ExpectedSha256) {{
         Write-RunnerLog "ERROR: SHA-256 mismatch. Expected $ExpectedSha256, got $VerifiedSha256"
-        Write-UpdateResult "failed" -3 $false "Pre-execution SHA-256 mismatch: expected $ExpectedSha256, got $VerifiedSha256" $null "not_attempted" "Re-download the official release from Settings -> Updates."
+        Write-UpdateResult "failed" (-3) $false "Pre-execution SHA-256 mismatch: expected $ExpectedSha256, got $VerifiedSha256" $null "not_attempted" "Re-download the official release from Settings -> Updates."
         exit 3
     }}
     Write-RunnerLog "SHA-256 verified: $VerifiedSha256"
 
-    # Wait gracefully for main PID and any VoxPilot.exe processes in InstallDir (up to 20s),
+    # Wait gracefully for main PID and any helper/child processes executing from InstallDir (up to 25s),
     # then force-terminate lingering processes belonging strictly to InstallDir and wait up to 10s more.
-    $graceDeadline = (Get-Date).AddSeconds(20)
+    $graceDeadline = (Get-Date).AddSeconds(25)
     while ((Get-Date) -lt $graceDeadline) {{
         $mainAlive = ($WaitPid -gt 0) -and [bool](Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)
-        $lingering = Get-LingeringInstallProcesses -TargetDir $InstallDir
+        $lingering = Get-LingeringInstallProcesses -TargetDir $InstallDir -ParentWaitPid $WaitPid -SkipExePath $InstallerPath
         if (-not $mainAlive -and $lingering.Count -eq 0) {{ break }}
         Start-Sleep -Milliseconds 300
     }}
 
     $mainAlive = ($WaitPid -gt 0) -and [bool](Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)
-    $lingering = Get-LingeringInstallProcesses -TargetDir $InstallDir
+    $lingering = Get-LingeringInstallProcesses -TargetDir $InstallDir -ParentWaitPid $WaitPid -SkipExePath $InstallerPath
     if ($mainAlive -or $lingering.Count -gt 0) {{
         $killedPids = @()
-        Write-RunnerLog "Processes still running after grace period; terminating lingering VoxPilot processes in $InstallDir..."
+        Write-RunnerLog "Processes still running after grace period; terminating lingering processes in $InstallDir..."
         if ($mainAlive) {{
             Stop-Process -Id $WaitPid -Force -ErrorAction SilentlyContinue
             $killedPids += $WaitPid
@@ -664,7 +774,7 @@ try {{
         $forceDeadline = (Get-Date).AddSeconds(10)
         while ((Get-Date) -lt $forceDeadline) {{
             $mainAlive = ($WaitPid -gt 0) -and [bool](Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)
-            $lingering = Get-LingeringInstallProcesses -TargetDir $InstallDir
+            $lingering = Get-LingeringInstallProcesses -TargetDir $InstallDir -ParentWaitPid $WaitPid -SkipExePath $InstallerPath
             if (-not $mainAlive -and $lingering.Count -eq 0) {{ break }}
             Start-Sleep -Milliseconds 300
         }}
@@ -673,32 +783,59 @@ try {{
     }}
 
     $mainAlive = ($WaitPid -gt 0) -and [bool](Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)
-    $lingering = Get-LingeringInstallProcesses -TargetDir $InstallDir
+    $lingering = Get-LingeringInstallProcesses -TargetDir $InstallDir -ParentWaitPid $WaitPid -SkipExePath $InstallerPath
     if ($mainAlive -or $lingering.Count -gt 0) {{
         $msg = "Timed out waiting for running VoxPilot processes in $InstallDir to exit before installation."
         Write-RunnerLog "ERROR: $msg"
-        Write-UpdateResult "failed" -4 $false $msg $null "not_attempted" $DefaultRecovery
+        Write-UpdateResult "failed" (-4) $false $msg $null "not_attempted" $DefaultRecovery
         exit 4
     }}
-    Write-RunnerLog "All VoxPilot processes exited cleanly ($ProcTermSummary)."
+    Write-RunnerLog "All VoxPilot processes exited cleanly ($ProcTermSummary). Waiting 500ms for file locks to release..."
+    Start-Sleep -Milliseconds 500
+
+    # Verify write permission to InstallDir before launching installer
+    $permCheck = Test-InstallDirWritable -TargetDir $InstallDir
+    if (-not $permCheck.ok) {{
+        $msg = "Insufficient permissions to write to installation directory ($InstallDir): $($permCheck.error)"
+        Write-RunnerLog "ERROR: $msg"
+        Write-UpdateResult "failed" (-8) $false $msg $null "not_attempted" "Grant write access to $InstallDir or run $InstallerPath manually with appropriate privileges. Your previous installation and user data in %LOCALAPPDATA%\\VoxPilot were preserved."
+        exit 8
+    }}
 
     $argsList = @(
         "/SP-",
-        "/SILENT",
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
         "/NORESTART",
         "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
         "/DIR=`"$InstallDir`"",
         "/LOG=`"$LogFile`""
     )
     $InstallerArgsSummary = $argsList -join ' '
     Write-RunnerLog "Launching Inno Setup installer: $InstallerPath $InstallerArgsSummary"
-    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $argsList -PassThru
+    Remove-PyInstallerEnvVars
+    $proc = $null
+    try {{
+        $proc = Start-Process -FilePath $InstallerPath -ArgumentList $argsList -PassThru
+    }} catch {{
+        $msg = "Installer failed to start: $($_.Exception.Message)"
+        Write-RunnerLog "ERROR: $msg"
+        Write-UpdateResult "failed" (-10) $false $msg $null "not_attempted" $DefaultRecovery
+        exit 10
+    }}
+    if (-not $proc) {{
+        $msg = "Installer process failed to initialize."
+        Write-RunnerLog "ERROR: $msg"
+        Write-UpdateResult "failed" (-10) $false $msg $null "not_attempted" $DefaultRecovery
+        exit 10
+    }}
     $finished = $proc.WaitForExit($InstallerTimeoutMs)
     if (-not $finished) {{
         try {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }} catch {{}}
         $msg = "Installer timed out after $($InstallerTimeoutMs / 1000) seconds."
         Write-RunnerLog "ERROR: $msg"
-        Write-UpdateResult "failed" -5 $false $msg $null "not_attempted" $DefaultRecovery
+        Write-UpdateResult "failed" (-5) $false $msg $null "not_attempted" $DefaultRecovery
         exit 5
     }}
     $code = $proc.ExitCode
@@ -720,7 +857,7 @@ try {{
     if (-not $exeExists -or -not $exeInDir) {{
         $msg = "Post-install verification failed: executable missing or outside $InstallDir ($RelaunchExe)."
         Write-RunnerLog "ERROR: $msg"
-        Write-UpdateResult "failed" -6 $false $msg $null "not_attempted" $DefaultRecovery
+        Write-UpdateResult "failed" (-6) $false $msg $null "not_attempted" $DefaultRecovery
         exit 6
     }}
 
@@ -730,13 +867,13 @@ try {{
     if (-not $installedVer) {{
         $msg = "Post-install version verification failed: VERSION file not found in $InstallDir."
         Write-RunnerLog "ERROR: $msg"
-        Write-UpdateResult "failed" -7 $false $msg $null "not_attempted" $DefaultRecovery
+        Write-UpdateResult "failed" (-7) $false $msg $null "not_attempted" $DefaultRecovery
         exit 7
     }}
     if ($expectedVer -and ($installedVer -ne $expectedVer)) {{
         $msg = "Post-install version verification failed: expected v$expectedVer, found v$installedVer."
         Write-RunnerLog "ERROR: $msg"
-        Write-UpdateResult "failed" -7 $false $msg $installedVer "not_attempted" $DefaultRecovery
+        Write-UpdateResult "failed" (-7) $false $msg $installedVer "not_attempted" $DefaultRecovery
         exit 7
     }}
     Write-RunnerLog "Verified installed executable and VERSION=v$installedVer"
@@ -745,12 +882,20 @@ try {{
     $restartResult = "not_requested"
     if ($Relaunch) {{
         Write-RunnerLog "Relaunching verified application: $RelaunchExe"
-        Start-Process -FilePath $RelaunchExe -WorkingDirectory $InstallDir
-        $didRelaunch = $true
-        $restartResult = "relaunched"
+        Remove-PyInstallerEnvVars
+        try {{
+            Start-Process -FilePath $RelaunchExe -WorkingDirectory $InstallDir -PassThru | Out-Null
+            $didRelaunch = $true
+            $restartResult = "relaunched"
+        }} catch {{
+            $msg = "Update installed v$installedVer, but failed to relaunch $RelaunchExe`: $($_.Exception.Message)"
+            Write-RunnerLog "ERROR: $msg"
+            Write-UpdateResult "failed" (-11) $false $msg $installedVer "failed" "VoxPilot v$installedVer was installed. Please launch it manually from $RelaunchExe."
+            exit 11
+        }}
 
         if ($HealthUrl) {{
-            Write-RunnerLog "Polling relaunched backend health endpoint: $HealthUrl"
+            Write-RunnerLog "Polling relaunched backend health endpoint (timeout=$($HealthTimeoutSec)s): $HealthUrl"
             $healthDeadline = (Get-Date).AddSeconds($HealthTimeoutSec)
             $healthOk = $false
             $lastHealthErr = "Timed out waiting for backend health endpoint."
@@ -772,7 +917,7 @@ try {{
                 $BackendHealthObj = @{{ ok = $false; url = $HealthUrl; status = "unhealthy"; version = $null; error = $lastHealthErr }}
                 $msg = "Relaunched VoxPilot failed backend health verification: $lastHealthErr"
                 Write-RunnerLog "ERROR: $msg"
-                Write-UpdateResult "failed" -9 $true $msg $installedVer "health_check_failed" $DefaultRecovery
+                Write-UpdateResult "failed" (-9) $true $msg $installedVer "health_check_failed" $DefaultRecovery
                 exit 9
             }}
             $restartResult = "relaunched_and_verified"
@@ -786,8 +931,14 @@ try {{
 }} catch {{
     $errMsg = $_.Exception.Message
     Write-RunnerLog "EXCEPTION: $errMsg"
-    Write-UpdateResult "failed" -99 $false $errMsg $null "failed" $DefaultRecovery
+    Write-UpdateResult "failed" (-99) $false $errMsg $null "failed" $DefaultRecovery
     exit 99
+}} finally {{
+    try {{
+        if (Test-Path -LiteralPath $AckFile) {{
+            Remove-Item -LiteralPath $AckFile -Force -ErrorAction SilentlyContinue
+        }}
+    }} catch {{}}
 }}
 """
     script_path.write_text(ps_content, encoding="utf-8")

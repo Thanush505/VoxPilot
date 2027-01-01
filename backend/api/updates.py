@@ -62,6 +62,13 @@ class UpdateDismissRequest(BaseModel):
     )
 
 
+class UpdateAcknowledgeRequest(BaseModel):
+    session_id: Optional[str] = Field(
+        default=None,
+        description="Install session ID to acknowledge and dismiss the post-update notification for",
+    )
+
+
 class UpdateSettingsRequest(BaseModel):
     auto_check_enabled: Optional[bool] = Field(
         default=None,
@@ -115,6 +122,12 @@ async def _handle_dismiss_update(request: Request, req: UpdateDismissRequest) ->
     _verify_trusted_request(request)
     svc = get_shared_update_service()
     return svc.dismiss_notification(version=req.version)
+
+
+async def _handle_acknowledge_result(request: Request, req: UpdateAcknowledgeRequest) -> Dict[str, Any]:
+    _verify_trusted_request(request)
+    svc = get_shared_update_service()
+    return svc.acknowledge_install_result(session_id=req.session_id)
 
 
 async def _handle_get_settings() -> Dict[str, Any]:
@@ -217,6 +230,15 @@ def _register_routes(r: APIRouter) -> None:
         """Dismiss the update notification banner ('Remind Me Later') for the current version."""
         body = req or UpdateDismissRequest()
         return await _handle_dismiss_update(request, body)
+
+    @r.post("/updates/acknowledge-result")
+    async def acknowledge_update_result(
+        request: Request,
+        req: Optional[UpdateAcknowledgeRequest] = None,
+    ) -> Dict[str, Any]:
+        """Acknowledge and dismiss the post-update success or failure notification."""
+        body = req or UpdateAcknowledgeRequest()
+        return await _handle_acknowledge_result(request, body)
 
     @r.get("/updates/settings")
     async def get_update_settings() -> Dict[str, Any]:

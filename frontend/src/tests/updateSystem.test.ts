@@ -358,4 +358,58 @@ describe('In-App Software Update System Frontend Tests', () => {
     expect(settingsRes.data?.settings.channel).toBe('beta');
     expect(settingsRes.data?.settings.auto_install_enabled).toBe(false);
   });
+
+  it('10. acknowledges post-update success and failure notifications via POST /api/updates/acknowledge-result', async () => {
+    const successStatus = makeMockUpdateStatus({
+      installed_version: '0.5.6',
+      latest_version: '0.5.6',
+      install_notification: {
+        kind: 'success',
+        session_id: 'upd_sess_123',
+        previous_version: '0.5.5',
+        target_version: '0.5.6',
+        installed_version: '0.5.6',
+        message: 'VoxPilot was successfully updated to v0.5.6.',
+        recovery_hint: null,
+        diagnostic_log: null,
+        completed_at: '2027-01-01T15:00:00Z',
+      },
+    });
+    const ackedStatus = makeMockUpdateStatus({
+      installed_version: '0.5.6',
+      latest_version: '0.5.6',
+      install_notification: null,
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(successStatus), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(ackedStatus), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+    const statusRes = await apiClient.getUpdateStatus();
+    expect(statusRes.ok).toBe(true);
+    expect(statusRes.data?.install_notification?.kind).toBe('success');
+    expect(statusRes.data?.install_notification?.installed_version).toBe('0.5.6');
+
+    const ackRes = await apiClient.acknowledgeUpdateResult('upd_sess_123');
+    expect(ackRes.ok).toBe(true);
+    expect(ackRes.data?.install_notification).toBeNull();
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      expect.stringContaining('/api/updates/acknowledge-result'),
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ session_id: 'upd_sess_123' }),
+      })
+    );
+  });
 });

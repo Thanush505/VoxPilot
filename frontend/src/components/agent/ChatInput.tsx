@@ -46,9 +46,12 @@ interface ChatInputProps {
 
 const VOICE_PHASE_LABELS: Record<VoicePhase, string> = {
   idle: 'Voice Mode Idle',
+  starting: 'Initializing microphone...',
   listening: 'Listening for speech...',
   transcribing: 'Transcribing speech (Faster-Whisper)...',
   processing: 'Processing command with VoxPilot Agent...',
+  planning: 'Planning desktop actions...',
+  executing: 'Executing desktop action...',
   speaking: 'Speaking response (Piper TTS)...',
   interrupted: 'Voice Interaction Interrupted',
   error: 'Voice Mode Error',

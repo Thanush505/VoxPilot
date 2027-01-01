@@ -482,6 +482,53 @@ def test_download_network_failure_handled_gracefully(tmp_path: Path) -> None:
     assert status["error_code"] == "download_failed"
 
 
+def test_download_uses_dedicated_download_timeout(tmp_path: Path) -> None:
+    from backend.updater.update_service import DEFAULT_DOWNLOAD_TIMEOUT_SECONDS
+
+    assert DEFAULT_DOWNLOAD_TIMEOUT_SECONDS >= 60.0
+    settings_mgr = UpdateSettingsManager(config_path=tmp_path / "update_settings.json")
+    service = UpdateService(
+        settings_manager=settings_mgr,
+        updates_dir=tmp_path / "updates",
+        installed_version="0.5.0",
+        http_timeout_seconds=10.0,
+        download_timeout_seconds=75.0,
+    )
+    installer_bytes, expected_digest = _make_fake_installer_bytes("0.6.0")
+    dl_url = "https://github.com/Thanush505/VoxPilot/releases/download/v0.6.0/VoxPilot-Setup.exe"
+    release_payload = _make_github_release_payload(
+        tag_name="v0.6.0",
+        sha256_hex=expected_digest,
+        download_url=dl_url,
+        asset_size=len(installer_bytes),
+    )
+
+    with patch.object(service, "_fetch_json_url", return_value=(release_payload, {})):
+        service.check_for_updates(force=True)
+
+    captured_timeout = {}
+
+    def _fake_urlopen(req, timeout=None):
+        captured_timeout["value"] = timeout
+        return _FakeHttpResponse(installer_bytes, status=200, url=dl_url)
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen), patch(
+        "backend.updater.update_service.inspect_authenticode_signature",
+        return_value={
+            "signature_checked": True,
+            "signature_status": "NotSigned",
+            "signature_valid": False,
+            "signer_subject": None,
+            "integrity_verification": "SHA-256",
+            "publisher_verification_note": "ok",
+        },
+    ):
+        status = service.start_download(background=False)
+
+    assert status["state"] == "ready_to_install"
+    assert captured_timeout["value"] == 75.0
+
+
 # ==============================================================================
 # 5. Persistent Update Settings & FastAPI Endpoints Tests
 # ==============================================================================
@@ -621,7 +668,12 @@ def test_external_updater_simulated_upgrade_and_user_data_preservation(tmp_path:
     # Case B: Verified SHA-256 installer upgrades VERSION to 0.6.0 and preserves all user data
     def _mock_installer_run(cmd, **kwargs):
         assert str(installer_path) == cmd[0]
-        assert "/SILENT" in cmd
+        assert "/VERYSILENT" in cmd
+        assert "/SUPPRESSMSGBOXES" in cmd
+        assert "/FORCECLOSEAPPLICATIONS" in cmd
+        assert "/CLOSEAPPLICATIONS" in cmd
+        assert "/NORESTART" in cmd
+        assert "/SP-" in cmd
         assert f"/DIR={install_dir}" in cmd
         # Simulate Inno Setup upgrading VERSION in install_dir without touching user_data_dir
         version_file.write_text("0.6.0\n", encoding="utf-8")
@@ -852,7 +904,12 @@ def test_powershell_updater_script_quotes_paths_and_verifies_version(tmp_path: P
     content = script.read_text(encoding="utf-8")
     assert '"/DIR=`"$InstallDir`""' in content
     assert '"/LOG=`"$LogFile`""' in content
+    assert '"/VERYSILENT"' in content
+    assert '"/SUPPRESSMSGBOXES"' in content
+    assert '"/FORCECLOSEAPPLICATIONS"' in content
     assert "Resolve-InstalledVersion" in content
+    assert "Test-InstallDirWritable" in content
+    assert "updater_started_" in content
     assert "UTF8Encoding $false" in content
     assert "_internal" in content
 
@@ -994,4 +1051,317 @@ def test_external_updater_fails_when_backend_health_reports_old_version(tmp_path
     assert res["restart_result"] == "health_check_failed"
     assert res["recovery_hint"] is not None
     assert (logs_dir / "update_test_sess_fail.log").is_file()
+
+
+def test_trigger_install_rejects_silent_exit_code_zero_without_closing_app(tmp_path: Path) -> None:
+    """Regression: PowerShell 5.1 under DETACHED_PROCESS exits immediately with rc=0 without running.
+    trigger_install must detect immediate rc=0 with no completed result and refuse to close VoxPilot."""
+    settings_mgr = UpdateSettingsManager(config_path=tmp_path / "update_settings.json")
+    updates_dir = tmp_path / "updates"
+    updates_dir.mkdir(parents=True)
+    installer_path = updates_dir / "VoxPilot-Setup-0.5.1.exe"
+    installer_bytes, sha = _make_fake_installer_bytes("0.5.1")
+    installer_path.write_bytes(installer_bytes)
+
+    svc = UpdateService(settings_manager=settings_mgr, updates_dir=updates_dir, installed_version="0.5.0")
+    svc._state = "ready_to_install"
+    svc._latest_version = "0.5.1"
+    svc._expected_sha256 = sha
+    svc._sha256_verified = True
+    svc._downloaded_installer_path = installer_path
+
+    mock_proc = MagicMock()
+    mock_proc.poll.return_value = 0  # Silent exit without writing result/ack!
+    shutdown_called = threading.Event()
+
+    with patch("backend.updater.update_service.subprocess.Popen", return_value=mock_proc):
+        with pytest.raises(UpdateError, match="exited immediately with code 0"):
+            svc.trigger_install(
+                confirm=True,
+                relaunch=True,
+                shutdown_app=True,
+                shutdown_callback=lambda: shutdown_called.set(),
+            )
+
+    assert not shutdown_called.is_set()
+    assert svc._state == "failed"
+    assert svc._error_code == "updater_launch_failed"
+
+
+def test_trigger_install_uses_create_no_window_and_clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Updater must NEVER use DETACHED_PROCESS on Windows and must strip PyInstaller env vars."""
+    settings_mgr = UpdateSettingsManager(config_path=tmp_path / "update_settings.json")
+    updates_dir = tmp_path / "updates"
+    updates_dir.mkdir(parents=True)
+    installer_path = updates_dir / "VoxPilot-Setup-0.5.1.exe"
+    installer_bytes, sha = _make_fake_installer_bytes("0.5.1")
+    installer_path.write_bytes(installer_bytes)
+
+    monkeypatch.setenv("_MEIPASS2", r"C:\fake_mei")
+    monkeypatch.setenv("PYTHONHOME", r"C:\fake_pyhome")
+    monkeypatch.setenv("PYTHONPATH", r"C:\fake_pypath")
+
+    svc = UpdateService(settings_manager=settings_mgr, updates_dir=updates_dir, installed_version="0.5.0")
+    svc._state = "ready_to_install"
+    svc._latest_version = "0.5.1"
+    svc._expected_sha256 = sha
+    svc._sha256_verified = True
+    svc._downloaded_installer_path = installer_path
+
+    captured: Dict[str, Any] = {}
+    mock_proc = MagicMock()
+    mock_proc.poll.return_value = None
+
+    def _fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return mock_proc
+
+    with patch("backend.updater.update_service.subprocess.Popen", side_effect=_fake_popen):
+        res = svc.trigger_install(confirm=True, relaunch=True, shutdown_app=False)
+
+    assert res["state"] == "installing"
+    assert captured["cmd"][0].lower().endswith("powershell.exe") or captured["cmd"][0].lower() == "powershell"
+    assert "-WindowStyle" not in captured["cmd"]
+    assert captured["kwargs"]["close_fds"] is True
+    env = captured["kwargs"]["env"]
+    assert "_MEIPASS2" not in env
+    assert "PYTHONHOME" not in env
+    assert "PYTHONPATH" not in env
+    if sys.platform == "win32":
+        import subprocess as sp
+        flags = captured["kwargs"]["creationflags"]
+        assert (flags & sp.DETACHED_PROCESS) == 0
+        assert (flags & sp.CREATE_NO_WINDOW) != 0
+        assert (flags & sp.CREATE_NEW_PROCESS_GROUP) != 0
+
+
+def test_trigger_install_rejects_downgrade_or_same_version(tmp_path: Path) -> None:
+    """trigger_install must refuse installing a version <= installed_version."""
+    settings_mgr = UpdateSettingsManager(config_path=tmp_path / "update_settings.json")
+    updates_dir = tmp_path / "updates"
+    updates_dir.mkdir(parents=True)
+    installer_path = updates_dir / "VoxPilot-Setup-0.5.0.exe"
+    installer_bytes, sha = _make_fake_installer_bytes("0.5.0")
+    installer_path.write_bytes(installer_bytes)
+
+    svc = UpdateService(settings_manager=settings_mgr, updates_dir=updates_dir, installed_version="0.5.0")
+    svc._state = "ready_to_install"
+    svc._latest_version = "0.5.0"
+    svc._expected_sha256 = sha
+    svc._sha256_verified = True
+    svc._downloaded_installer_path = installer_path
+
+    with patch("backend.updater.update_service.subprocess.Popen") as mock_popen:
+        with pytest.raises(UpdateError, match="not newer than installed"):
+            svc.trigger_install(confirm=True, relaunch=True, shutdown_app=True)
+    assert svc._error_code == "version_not_newer"
+    mock_popen.assert_not_called()
+
+
+def test_external_updater_error_codes_permissions_launch_relaunch_downgrade(tmp_path: Path) -> None:
+    """Verify distinct failure exit codes: -12 downgrade, -8 permissions, -10 launch fail, -11 relaunch fail."""
+    install_dir, exe_path, version_file, updates_dir, installer_path, sha, result_file = _setup_isolated_install(
+        tmp_path, initial_version="0.5.0"
+    )
+
+    # -12: Target not newer than previous
+    down_res = execute_external_update(
+        installer_path=installer_path,
+        expected_sha256=sha,
+        target_version="0.5.0",
+        previous_version="0.5.1",
+        result_file=result_file,
+        install_dir=install_dir,
+        relaunch=False,
+    )
+    assert down_res["status"] == "failed"
+    assert down_res["exit_code"] == -12
+
+    # -8: Insufficient permissions
+    with patch("backend.updater.updater_runner.check_install_dir_writable", return_value=(False, "Access denied")):
+        perm_res = execute_external_update(
+            installer_path=installer_path,
+            expected_sha256=sha,
+            target_version="0.5.1",
+            previous_version="0.5.0",
+            result_file=result_file,
+            install_dir=install_dir,
+            relaunch=False,
+        )
+    assert perm_res["status"] == "failed"
+    assert perm_res["exit_code"] == -8
+
+    # -10: Installer fails to start
+    with patch("backend.updater.updater_runner.subprocess.run", side_effect=PermissionError("Blocked by policy")):
+        launch_res = execute_external_update(
+            installer_path=installer_path,
+            expected_sha256=sha,
+            target_version="0.5.1",
+            previous_version="0.5.0",
+            result_file=result_file,
+            install_dir=install_dir,
+            relaunch=False,
+        )
+    assert launch_res["status"] == "failed"
+    assert launch_res["exit_code"] == -10
+
+    # -11: Relaunch fails after successful install
+    def _mock_ok(cmd, **kwargs):
+        version_file.write_text("0.5.1\n", encoding="utf-8")
+        m = MagicMock()
+        m.returncode = 0
+        return m
+
+    with (
+        patch("backend.updater.updater_runner.subprocess.run", side_effect=_mock_ok),
+        patch("backend.updater.updater_runner.subprocess.Popen", side_effect=OSError("Failed to spawn")),
+    ):
+        relaunch_res = execute_external_update(
+            installer_path=installer_path,
+            expected_sha256=sha,
+            target_version="0.5.1",
+            previous_version="0.5.0",
+            result_file=result_file,
+            install_dir=install_dir,
+            relaunch_exe=exe_path,
+            relaunch=True,
+        )
+    assert relaunch_res["status"] == "failed"
+    assert relaunch_res["exit_code"] == -11
+    assert relaunch_res["restart_result"] == "failed"
+
+
+def test_install_notification_success_and_acknowledge_endpoint(tmp_path: Path) -> None:
+    """install_notification emits success ONLY when exit_code==0 and installed_version==target_version."""
+    settings_mgr = UpdateSettingsManager(config_path=tmp_path / "update_settings.json")
+    updates_dir = tmp_path / "updates"
+    updates_dir.mkdir(parents=True)
+    result_file = updates_dir / "update_install_result.json"
+
+    # Case 1: completed but running version still old -> must NOT emit success notification
+    result_file.write_text(json.dumps({
+        "status": "completed",
+        "session_id": "sess_ok_1",
+        "previous_version": "0.5.5",
+        "target_version": "0.5.6",
+        "installed_version": "0.5.6",
+        "exit_code": 0,
+        "completed_at": "2027-01-01T15:00:00Z",
+    }), encoding="utf-8")
+    old_svc = UpdateService(settings_manager=settings_mgr, updates_dir=updates_dir, installed_version="0.5.5")
+    assert old_svc.get_status()["install_notification"] is None
+
+    # Case 2: running version matches target_version -> emits success notification
+    new_svc = UpdateService(settings_manager=settings_mgr, updates_dir=updates_dir, installed_version="0.5.6")
+    notif = new_svc.get_status()["install_notification"]
+    assert notif is not None
+    assert notif["kind"] == "success"
+    assert notif["installed_version"] == "0.5.6"
+    assert notif["session_id"] == "sess_ok_1"
+
+    # Acknowledge via FastAPI endpoint persists dismissal
+    with patch("backend.api.updates.get_shared_update_service", return_value=new_svc):
+        client = TestClient(app)
+        ack_res = client.post("/api/updates/acknowledge-result", json={"session_id": "sess_ok_1"})
+    assert ack_res.status_code == 200
+    assert ack_res.json()["install_notification"] is None
+    assert settings_mgr.load()["acknowledged_install_session_id"] == "sess_ok_1"
+
+
+def test_download_reuses_already_verified_installer_and_redownloads_corrupt(tmp_path: Path) -> None:
+    settings_mgr = UpdateSettingsManager(config_path=tmp_path / "update_settings.json")
+    updates_dir = tmp_path / "updates"
+    updates_dir.mkdir(parents=True)
+    svc = UpdateService(settings_manager=settings_mgr, updates_dir=updates_dir, installed_version="0.5.0")
+    installer_bytes, expected_digest = _make_fake_installer_bytes("0.6.0")
+    dl_url = "https://github.com/Thanush505/VoxPilot/releases/download/v0.6.0/VoxPilot-Setup.exe"
+    release_payload = _make_github_release_payload(
+        tag_name="v0.6.0",
+        sha256_hex=expected_digest,
+        download_url=dl_url,
+        asset_size=len(installer_bytes),
+    )
+
+    with patch.object(svc, "_fetch_json_url", return_value=(release_payload, {})):
+        svc.check_for_updates(force=True)
+
+    # Place verified file already on disk -> must reuse without calling urlopen
+    existing_path = updates_dir / "VoxPilot-Setup-0.6.0.exe"
+    existing_path.write_bytes(installer_bytes)
+    with patch("urllib.request.urlopen") as mock_urlopen, patch(
+        "backend.updater.update_service.inspect_authenticode_signature",
+        return_value={"signature_checked": True, "signature_status": "NotSigned", "signature_valid": False, "signer_subject": None, "integrity_verification": "SHA-256", "publisher_verification_note": "ok"},
+    ):
+        status = svc.start_download(background=False)
+    mock_urlopen.assert_not_called()
+    assert status["state"] == "ready_to_install"
+    assert status["download"]["sha256_verified"] is True
+
+    # Corrupt existing file -> must delete and download fresh
+    existing_path.write_bytes(b"CORRUPTED")
+    svc._state = "update_available"
+    svc._sha256_verified = False
+    svc._downloaded_installer_path = None
+    fake_resp = _FakeHttpResponse(installer_bytes, status=200, url=dl_url)
+    with patch("urllib.request.urlopen", return_value=fake_resp) as mock_urlopen, patch(
+        "backend.updater.update_service.inspect_authenticode_signature",
+        return_value={"signature_checked": True, "signature_status": "NotSigned", "signature_valid": False, "signer_subject": None, "integrity_verification": "SHA-256", "publisher_verification_note": "ok"},
+    ):
+        status2 = svc.start_download(background=False)
+    mock_urlopen.assert_called_once()
+    assert status2["state"] == "ready_to_install"
+    assert existing_path.read_bytes() == installer_bytes
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell detached launch test")
+def test_real_windows_powershell_updater_startup_handshake_and_survival(tmp_path: Path) -> None:
+    """Non-mocked test: spawn real PowerShell updater from a console-free parent exiting via os._exit(0)."""
+    import subprocess as sp
+
+    updates_dir = tmp_path / "updates"
+    updates_dir.mkdir(parents=True)
+    result_file = updates_dir / "update_install_result.json"
+    install_dir = tmp_path / "Programs" / "VoxPilot"
+    install_dir.mkdir(parents=True)
+    (install_dir / "VERSION").write_text("0.5.0\n", encoding="utf-8")
+    # Script checks SHA-256 mismatch cleanly after waiting for parent exit — proves startup ack + survival!
+    installer_path = updates_dir / "VoxPilot-Setup-0.5.1.exe"
+    installer_path.write_bytes(b"DUMMY")
+    ps_script = generate_powershell_updater_script(
+        script_path=updates_dir / "run_voxpilot_updater.ps1",
+        installer_path=installer_path,
+        expected_sha256="a" * 64,
+        target_version="0.5.1",
+        result_file=result_file,
+        wait_pid=0,
+        install_dir=install_dir,
+        relaunch_exe=install_dir / "VoxPilot.exe",
+        relaunch=False,
+        session_id="live_ps_test_001",
+        previous_version="0.5.0",
+        logs_dir=tmp_path / "logs",
+    )
+    from backend.updater.update_service import _build_clean_updater_env, _resolve_powershell_executable
+
+    ps_exe = _resolve_powershell_executable()
+    blog = updates_dir / "updater_bootstrap.log"
+    with open(blog, "w", encoding="utf-8") as fh:
+        p = sp.Popen(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ps_script)],
+            cwd=str(updates_dir),
+            stdin=sp.DEVNULL,
+            stdout=fh,
+            stderr=sp.STDOUT,
+            creationflags=sp.CREATE_NO_WINDOW | sp.CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+            env=_build_clean_updater_env(),
+        )
+    rc = p.wait(timeout=10)
+    assert rc == 3  # Reached SHA-256 check and rejected mismatch cleanly!
+    data = json.loads(result_file.read_text(encoding="utf-8"))
+    assert data["session_id"] == "live_ps_test_001"
+    assert data["status"] == "failed"
+    assert data["exit_code"] == -3
+    assert (tmp_path / "logs" / "update_live_ps_test_001.log").is_file()
 

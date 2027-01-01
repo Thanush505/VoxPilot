@@ -9,30 +9,36 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("voxpilot.desktop.floating_orb")
 
 ORB_WINDOW_TITLE = "VoxPilot Voice Orb"
 ORB_COLLAPSED_SIZE: Tuple[int, int] = (228, 60)
-ORB_EXPANDED_SIZE: Tuple[int, int] = (308, 296)
+ORB_EXPANDED_SIZE: Tuple[int, int] = (320, 356)
 ORB_SCREEN_MARGIN = 20
 ORB_BACKGROUND_COLOR = "#0D1321"
+ORB_MIN_OPACITY = 0.55
+ORB_MAX_OPACITY = 1.0
+ORB_DEFAULT_OPACITY = 0.96
 
 ORB_STATE_BORDER_COLORS: Dict[str, str] = {
-    "idle": "#2A354C",
+    "idle": "#3B82F6",
     "starting": "#38BDF8",
-    "listening": "#10B981",
+    "listening": "#14B8A6",
     "transcribing": "#A855F7",
     "processing": "#A855F7",
-    "planning": "#A855F7",
+    "planning": "#8B5CF6",
     "executing": "#3B82F6",
     "speaking": "#F59E0B",
     "error": "#EF4444",
 }
 
 VALID_ORB_CORNERS = frozenset({"top_left", "top_right", "bottom_left", "bottom_right", "custom"})
+VALID_ORB_MODES = frozenset({"compact", "expanded"})
+VALID_ORB_INTENSITIES = frozenset({"subtle", "balanced", "expressive"})
 
 
 def _hex_to_colorref(hex_color: str) -> int:
@@ -171,6 +177,121 @@ def _pick_monitor_for_point(
     return min(monitors, key=_dist_sq)
 
 
+def compute_virtual_bounds(monitors: List[MonitorWorkArea]) -> Tuple[int, int, int, int]:
+    """Return enclosing (left, top, right, bottom) virtual desktop bounds across all monitors."""
+    if not monitors:
+        return (0, 0, 1920, 1040)
+    return (
+        min(m.left for m in monitors),
+        min(m.top for m in monitors),
+        max(m.right for m in monitors),
+        max(m.bottom for m in monitors),
+    )
+
+
+def clamp_rect_to_monitors(
+    x: int,
+    y: int,
+    phys_w: int,
+    phys_h: int,
+    monitors: Optional[List[MonitorWorkArea]] = None,
+    margin: int = 0,
+) -> Tuple[int, int, MonitorWorkArea, bool]:
+    """Clamp (x, y, phys_w, phys_h) onto an accessible monitor work area.
+
+    Returns (clamped_x, clamped_y, target_monitor, was_recovered).
+    If the center point of the rect falls outside every connected monitor (e.g., a
+    disconnected secondary monitor), it recovers cleanly onto the nearest monitor work
+    area with ``ORB_SCREEN_MARGIN`` clearance while preserving negative coordinates on
+    monitors located left or above the primary monitor.
+    """
+    active_monitors = monitors if monitors else get_display_monitors()
+    if not active_monitors:
+        active_monitors = [MonitorWorkArea(index=0, left=0, top=0, right=1920, bottom=1040, is_primary=True, dpi=96)]
+
+    cx = int(x) + max(1, int(phys_w)) // 2
+    cy = int(y) + max(1, int(phys_h)) // 2
+    containing = None
+    for mon in active_monitors:
+        if mon.left <= cx < mon.right and mon.top <= cy < mon.bottom:
+            containing = mon
+            break
+
+    recovered = containing is None
+    target = containing if containing is not None else _pick_monitor_for_point(cx, cy, active_monitors)
+    eff_margin = int(round((ORB_SCREEN_MARGIN if recovered else margin) * target.scale))
+
+    safe_w = min(max(1, int(phys_w)), target.width)
+    safe_h = min(max(1, int(phys_h)), target.height)
+
+    min_x = target.left + min(eff_margin, max(0, (target.width - safe_w) // 2))
+    max_x = max(min_x, target.right - safe_w - min(eff_margin, max(0, (target.width - safe_w) // 2)))
+    min_y = target.top + min(eff_margin, max(0, (target.height - safe_h) // 2))
+    max_y = max(min_y, target.bottom - safe_h - min(eff_margin, max(0, (target.height - safe_h) // 2)))
+
+    clamped_x = min(max(int(x), min_x), max_x)
+    clamped_y = min(max(int(y), min_y), max_y)
+    return clamped_x, clamped_y, target, recovered
+
+
+def compute_edge_snap_position(
+    x: int,
+    y: int,
+    phys_w: int,
+    phys_h: int,
+    monitor: MonitorWorkArea,
+    margin: int = ORB_SCREEN_MARGIN,
+) -> Tuple[int, int]:
+    """Snap a window rect to the nearest edge of ``monitor`` while staying inside work bounds."""
+    safe_w = min(max(1, int(phys_w)), monitor.width)
+    safe_h = min(max(1, int(phys_h)), monitor.height)
+    phys_margin = int(round(max(0, margin) * monitor.scale))
+    pad_x = min(phys_margin, max(0, (monitor.width - safe_w) // 2))
+    pad_y = min(phys_margin, max(0, (monitor.height - safe_h) // 2))
+
+    min_x = monitor.left + pad_x
+    max_x = max(min_x, monitor.right - safe_w - pad_x)
+    min_y = monitor.top + pad_y
+    max_y = max(min_y, monitor.bottom - safe_h - pad_y)
+
+    cx = min(max(int(x), min_x), max_x)
+    cy = min(max(int(y), min_y), max_y)
+
+    distances = {
+        "left": abs(cx - min_x),
+        "right": abs(max_x - cx),
+        "top": abs(cy - min_y),
+        "bottom": abs(max_y - cy),
+    }
+    nearest = min(distances, key=distances.get)  # type: ignore[arg-type]
+    if nearest == "left":
+        return min_x, cy
+    if nearest == "right":
+        return max_x, cy
+    if nearest == "top":
+        return cx, min_y
+    return cx, max_y
+
+
+def compute_eased_positions(
+    start_xy: Tuple[int, int],
+    end_xy: Tuple[int, int],
+    steps: int = 10,
+) -> List[Tuple[int, int]]:
+    """Return ease-out cubic interpolated coordinates between start_xy and end_xy."""
+    sx, sy = int(start_xy[0]), int(start_xy[1])
+    ex, ey = int(end_xy[0]), int(end_xy[1])
+    if (sx, sy) == (ex, ey) or steps <= 1:
+        return [(ex, ey)]
+    points: List[Tuple[int, int]] = []
+    for i in range(1, steps + 1):
+        t = float(i) / float(steps)
+        eased = 1.0 - (1.0 - t) ** 3
+        points.append((int(round(sx + (ex - sx) * eased)), int(round(sy + (ey - sy) * eased))))
+    points[-1] = (ex, ey)
+    return points
+
+
 def compute_orb_window_rect(
     corner: str = "bottom_right",
     width: int = ORB_COLLAPSED_SIZE[0],
@@ -275,9 +396,89 @@ def _get_win32_user32():
         user32.ShowWindow.restype = wintypes.BOOL
         user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
         user32.SetWindowRgn.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        user32.GetCursorPos.restype = wintypes.BOOL
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        user32.SetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND,
+            wintypes.COLORREF,
+            ctypes.c_ubyte,
+            wintypes.DWORD,
+        ]
+        user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
     except Exception:
         pass
     return user32
+
+
+def get_win32_cursor_pos() -> Optional[Tuple[int, int]]:
+    """Return physical desktop cursor coordinates via Win32 GetCursorPos."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        pt = wintypes.POINT()
+        if _get_win32_user32().GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
+    except Exception:
+        pass
+    return None
+
+
+def get_win32_window_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    """Return physical window rect (left, top, right, bottom) via Win32 GetWindowRect."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        rc = wintypes.RECT()
+        if _get_win32_user32().GetWindowRect(hwnd, ctypes.byref(rc)):
+            return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def is_win32_lbutton_down() -> bool:
+    """Return True if the primary left mouse button is currently held down."""
+    if sys.platform != "win32":
+        return False
+    try:
+        VK_LBUTTON = 0x01
+        return bool(_get_win32_user32().GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+    except Exception:
+        return False
+
+
+def apply_window_opacity(hwnd: int, opacity: float) -> bool:
+    """Apply layered alpha opacity (never color-key) while preserving orb topmost/no-activate flags."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TOPMOST = 0x00000008
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        LWA_ALPHA = 0x00000002
+
+        safe_opacity = max(ORB_MIN_OPACITY, min(ORB_MAX_OPACITY, float(opacity)))
+        alpha_byte = int(round(safe_opacity * 255.0))
+        user32 = _get_win32_user32()
+        ex_style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE) or 0)
+        new_style = ex_style | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        return bool(user32.SetLayeredWindowAttributes(hwnd, 0, alpha_byte, LWA_ALPHA))
+    except Exception as err:
+        logger.debug("Failed to apply opacity on orb HWND %s: %s", hwnd, err)
+        return False
 
 
 def _get_win32_dwmapi():
@@ -518,10 +719,37 @@ class FloatingOrbController:
         self._window: Any = None
         self._is_visible: bool = False
         self._panel_expanded: bool = False
+        self._default_mode_applied: bool = False
         self._last_phase: str = "idle"
         self._last_is_active: bool = False
         self._last_position: Optional[Tuple[int, int]] = None
+        self._last_opacity: float = ORB_DEFAULT_OPACITY
+        self._is_dragging: bool = False
+        self._drag_stop_event = threading.Event()
+        self._drag_thread: Optional[threading.Thread] = None
+        self._drag_anchor_offset: Tuple[int, int] = (0, 0)
+        self._drag_last_pos: Optional[Tuple[int, int]] = None
+        self._drag_settings: Dict[str, Any] = {}
+        self._on_position_committed: Optional[Callable[[int, int, str], None]] = None
         self._destroyed: bool = False
+
+    def set_position_commit_callback(
+        self,
+        callback: Optional[Callable[[int, int, str], None]],
+    ) -> None:
+        """Register a callback invoked with (x, y, corner) whenever a drag/snap completes."""
+        with self._lock:
+            self._on_position_committed = callback
+
+    @property
+    def is_dragging(self) -> bool:
+        with self._lock:
+            return self._is_dragging
+
+    @property
+    def last_position(self) -> Optional[Tuple[int, int]]:
+        with self._lock:
+            return self._last_position
 
     @property
     def has_window(self) -> bool:
@@ -562,7 +790,15 @@ class FloatingOrbController:
             corner = str(cfg.get("floating_orb_corner", "bottom_right"))
             custom_x = cfg.get("floating_orb_x")
             custom_y = cfg.get("floating_orb_y")
-            w, h = ORB_COLLAPSED_SIZE
+            default_mode = str(cfg.get("floating_orb_default_mode", "compact")).strip().lower()
+            start_expanded = default_mode == "expanded"
+            self._panel_expanded = start_expanded
+            self._default_mode_applied = True
+            self._last_opacity = max(
+                ORB_MIN_OPACITY,
+                min(ORB_MAX_OPACITY, float(cfg.get("floating_orb_opacity", ORB_DEFAULT_OPACITY))),
+            )
+            w, h = ORB_EXPANDED_SIZE if start_expanded else ORB_COLLAPSED_SIZE
             phys_x, phys_y, _phys_w, _phys_h, mon = compute_orb_window_rect(
                 corner=corner,
                 width=w,
@@ -587,7 +823,7 @@ class FloatingOrbController:
                 resizable=False,
                 hidden=True,
                 frameless=True,
-                easy_drag=True,
+                easy_drag=False,
                 shadow=True,
                 focus=False,
                 on_top=True,
@@ -629,23 +865,283 @@ class FloatingOrbController:
         return find_orb_window_hwnd(self.title)
 
     def refresh_window_style(self) -> None:
-        """Re-apply non-activating topmost flags and DWM rounded dark chrome after WebView2 load."""
+        """Re-apply non-activating topmost flags, opacity, and DWM rounded dark chrome after WebView2 load."""
         with self._lock:
             phase = self._last_phase
+            opacity = self._last_opacity
         hwnd = self._resolve_hwnd()
         if hwnd:
             apply_no_activate_topmost_style(hwnd)
+            apply_window_opacity(hwnd, opacity)
             apply_rounded_window_shape(
                 hwnd,
                 border_color_hex=self._border_color_for_phase(phase),
             )
+
+    def _current_logical_size(self) -> Tuple[int, int]:
+        with self._lock:
+            return ORB_EXPANDED_SIZE if self._panel_expanded else ORB_COLLAPSED_SIZE
+
+    def _move_hwnd_no_activate(self, hwnd: int, x: int, y: int, phys_w: int, phys_h: int) -> None:
+        try:
+            SWP_NOACTIVATE = 0x0010
+            SWP_NOOWNERZORDER = 0x0200
+            _get_win32_user32().SetWindowPos(
+                hwnd,
+                _hwnd_topmost(),
+                int(x),
+                int(y),
+                int(phys_w),
+                int(phys_h),
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        except Exception as err:
+            logger.debug("SetWindowPos drag move failed on HWND %s: %s", hwnd, err)
+
+    def _run_native_drag_loop(self, hwnd: int) -> None:
+        """Track physical cursor coordinates at ~120Hz via Win32 without stealing focus."""
+        try:
+            while not self._drag_stop_event.is_set():
+                if not is_win32_lbutton_down():
+                    break
+                cur = get_win32_cursor_pos()
+                if cur is None:
+                    break
+                with self._lock:
+                    off_x, off_y = self._drag_anchor_offset
+                    last_pos = self._drag_last_pos
+                    logical_w, logical_h = ORB_EXPANDED_SIZE if self._panel_expanded else ORB_COLLAPSED_SIZE
+                target_x = cur[0] - off_x
+                target_y = cur[1] - off_y
+                if last_pos != (target_x, target_y):
+                    mons = get_display_monitors()
+                    mon = _pick_monitor_for_point(cur[0], cur[1], mons)
+                    phys_w, phys_h = scale_logical_size((logical_w, logical_h), mon.scale)
+                    phys_w = min(phys_w, mon.width)
+                    phys_h = min(phys_h, mon.height)
+                    cx, cy, _tmon, _rec = clamp_rect_to_monitors(target_x, target_y, phys_w, phys_h, monitors=mons)
+                    self._move_hwnd_no_activate(hwnd, cx, cy, phys_w, phys_h)
+                    with self._lock:
+                        self._drag_last_pos = (cx, cy)
+                        self._last_position = (cx, cy)
+                time.sleep(0.008)
+        finally:
+            auto_finalize = False
+            with self._lock:
+                if self._is_dragging and not self._drag_stop_event.is_set():
+                    auto_finalize = True
+                    settings_copy = dict(self._drag_settings)
+                else:
+                    settings_copy = {}
+            if auto_finalize and not self._destroyed:
+                self._finalize_drag(settings_copy, join_thread=False)
+
+    def begin_drag(self, settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Start smooth native Win32 dragging anchored at the current cursor grab offset."""
+        cfg = dict(settings or {})
+        hwnd = self._resolve_hwnd()
+        with self._lock:
+            self._drag_stop_event.set()
+            prev_thread = self._drag_thread
+        if prev_thread is not None and prev_thread.is_alive() and prev_thread is not threading.current_thread():
+            prev_thread.join(timeout=0.3)
+
+        cur = get_win32_cursor_pos() if hwnd else None
+        rect = get_win32_window_rect(hwnd) if hwnd else None
+        with self._lock:
+            if rect is not None and cur is not None:
+                self._drag_anchor_offset = (cur[0] - rect[0], cur[1] - rect[1])
+                self._drag_last_pos = (rect[0], rect[1])
+                self._last_position = (rect[0], rect[1])
+            else:
+                self._drag_anchor_offset = (0, 0)
+                self._drag_last_pos = self._last_position
+            self._drag_settings = cfg
+            self._is_dragging = True
+            self._drag_stop_event.clear()
+            start_pos = self._drag_last_pos
+
+        if hwnd:
+            apply_no_activate_topmost_style(hwnd)
+            t = threading.Thread(
+                target=self._run_native_drag_loop,
+                args=(hwnd,),
+                name="VoxPilotOrbDragThread",
+                daemon=True,
+            )
+            with self._lock:
+                self._drag_thread = t
+            t.start()
+
+        return {
+            "dragging": True,
+            "x": start_pos[0] if start_pos else None,
+            "y": start_pos[1] if start_pos else None,
+        }
+
+    def move_drag(self, x: int, y: int, settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Move the orb window atomically to clamped coordinates without stealing focus."""
+        logical_w, logical_h = self._current_logical_size()
+        mons = get_display_monitors()
+        mon = _pick_monitor_for_point(int(x), int(y), mons)
+        phys_w, phys_h = scale_logical_size((logical_w, logical_h), mon.scale)
+        phys_w = min(phys_w, mon.width)
+        phys_h = min(phys_h, mon.height)
+        cx, cy, target_mon, recovered = clamp_rect_to_monitors(int(x), int(y), phys_w, phys_h, monitors=mons)
+
+        hwnd = self._resolve_hwnd()
+        if hwnd:
+            self._move_hwnd_no_activate(hwnd, cx, cy, phys_w, phys_h)
+        else:
+            with self._lock:
+                win = self._window
+            if win is not None and callable(getattr(win, "move", None)):
+                try:
+                    win.move(cx, cy)
+                except Exception:
+                    pass
+        with self._lock:
+            self._drag_last_pos = (cx, cy)
+            self._last_position = (cx, cy)
+        return {"x": cx, "y": cy, "monitor_index": target_mon.index, "recovered": recovered}
+
+    def _finalize_drag(
+        self,
+        settings: Optional[Dict[str, Any]] = None,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        join_thread: bool = True,
+    ) -> Dict[str, Any]:
+        cfg = dict(settings or {})
+        with self._lock:
+            self._drag_stop_event.set()
+            drag_thread = self._drag_thread
+            self._drag_thread = None
+            self._is_dragging = False
+            fallback_pos = self._drag_last_pos or self._last_position
+            commit_cb = self._on_position_committed
+            logical_w, logical_h = ORB_EXPANDED_SIZE if self._panel_expanded else ORB_COLLAPSED_SIZE
+
+        if join_thread and drag_thread is not None and drag_thread.is_alive() and drag_thread is not threading.current_thread():
+            drag_thread.join(timeout=0.4)
+
+        hwnd = self._resolve_hwnd()
+        rect = get_win32_window_rect(hwnd) if hwnd else None
+        if x is not None and y is not None:
+            raw_x, raw_y = int(x), int(y)
+        elif rect is not None:
+            raw_x, raw_y = rect[0], rect[1]
+        elif fallback_pos is not None:
+            raw_x, raw_y = fallback_pos
+        else:
+            raw_x, raw_y, _, _, _ = compute_orb_window_rect(
+                corner=str(cfg.get("floating_orb_corner", "bottom_right")),
+                width=logical_w,
+                height=logical_h,
+            )
+
+        mons = get_display_monitors()
+        mon = _pick_monitor_for_point(raw_x + logical_w // 2, raw_y + logical_h // 2, mons)
+        phys_w, phys_h = scale_logical_size((logical_w, logical_h), mon.scale)
+        phys_w = min(phys_w, mon.width)
+        phys_h = min(phys_h, mon.height)
+
+        clamped_x, clamped_y, target_mon, recovered = clamp_rect_to_monitors(
+            raw_x, raw_y, phys_w, phys_h, monitors=mons
+        )
+        # Recompute phys size if recovered onto a monitor with a different DPI
+        phys_w, phys_h = scale_logical_size((logical_w, logical_h), target_mon.scale)
+        phys_w = min(phys_w, target_mon.width)
+        phys_h = min(phys_h, target_mon.height)
+        clamped_x, clamped_y, target_mon, _ = clamp_rect_to_monitors(
+            clamped_x, clamped_y, phys_w, phys_h, monitors=mons
+        )
+
+        snap_enabled = bool(cfg.get("floating_orb_snap_to_edge", False))
+        animations_enabled = bool(cfg.get("floating_orb_animations", True))
+        snapped = False
+        final_x, final_y = clamped_x, clamped_y
+        if snap_enabled:
+            snap_x, snap_y = compute_edge_snap_position(
+                clamped_x, clamped_y, phys_w, phys_h, target_mon, margin=ORB_SCREEN_MARGIN
+            )
+            snapped = (snap_x, snap_y) != (clamped_x, clamped_y)
+            final_x, final_y = snap_x, snap_y
+            if hwnd:
+                steps = 10 if animations_enabled else 1
+                path = compute_eased_positions((clamped_x, clamped_y), (final_x, final_y), steps=steps)
+                for px, py in path:
+                    self._move_hwnd_no_activate(hwnd, px, py, phys_w, phys_h)
+                    if steps > 1:
+                        time.sleep(0.012)
+        elif hwnd:
+            self._move_hwnd_no_activate(hwnd, final_x, final_y, phys_w, phys_h)
+
+        if not hwnd:
+            with self._lock:
+                win = self._window
+            if win is not None and callable(getattr(win, "move", None)):
+                try:
+                    win.move(final_x, final_y)
+                except Exception:
+                    pass
+
+        with self._lock:
+            self._last_position = (final_x, final_y)
+            self._drag_last_pos = (final_x, final_y)
+
+        if commit_cb is not None:
+            try:
+                commit_cb(final_x, final_y, "custom")
+            except Exception as err:
+                logger.debug("Orb position commit callback failed: %s", err)
+
+        return {
+            "x": final_x,
+            "y": final_y,
+            "corner": "custom",
+            "snapped": snapped,
+            "recovered": recovered,
+            "monitor_index": target_mon.index,
+        }
+
+    def end_drag(
+        self,
+        settings: Optional[Dict[str, Any]] = None,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Finish dragging, clamp to monitor work area, optionally snap to edge, and persist."""
+        return self._finalize_drag(settings=settings, x=x, y=y, join_thread=True)
+
+    def reset_position(self, settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Reset orb to primary monitor bottom-right corner."""
+        cfg = dict(settings or {})
+        cfg["floating_orb_corner"] = "bottom_right"
+        cfg["floating_orb_x"] = None
+        cfg["floating_orb_y"] = None
+        with self._lock:
+            self._drag_stop_event.set()
+            self._is_dragging = False
+        self._apply_geometry(cfg)
+        with self._lock:
+            pos = self._last_position or (0, 0)
+        return {"x": pos[0], "y": pos[1], "corner": "bottom_right"}
 
     def _apply_geometry(self, settings: Dict[str, Any]) -> None:
         with self._lock:
             win = self._window
             expanded = self._panel_expanded
             phase = self._last_phase
+            dragging = self._is_dragging
+            opacity = max(
+                ORB_MIN_OPACITY,
+                min(ORB_MAX_OPACITY, float(settings.get("floating_orb_opacity", self._last_opacity))),
+            )
+            self._last_opacity = opacity
         if win is None:
+            return
+        if dragging:
             return
 
         w, h = ORB_EXPANDED_SIZE if expanded else ORB_COLLAPSED_SIZE
@@ -664,6 +1160,7 @@ class FloatingOrbController:
         hwnd = self._resolve_hwnd()
         if hwnd:
             apply_orb_window_bounds(hwnd, phys_x, phys_y, phys_w, phys_h, show=False)
+            apply_window_opacity(hwnd, opacity)
             apply_rounded_window_shape(
                 hwnd,
                 phys_w,
@@ -748,7 +1245,11 @@ class FloatingOrbController:
             self._last_phase = phase
             self._last_is_active = is_active
             if not target_visible:
-                self._panel_expanded = False
+                self._drag_stop_event.set()
+                self._is_dragging = False
+            elif not self._default_mode_applied:
+                self._panel_expanded = str(cfg.get("floating_orb_default_mode", "compact")).strip().lower() == "expanded"
+                self._default_mode_applied = True
             was_visible = self._is_visible
             self._is_visible = target_visible
             win = self._window
@@ -766,23 +1267,30 @@ class FloatingOrbController:
         return target_visible
 
     def set_panel_expanded(self, expanded: bool, settings: Optional[Dict[str, Any]] = None) -> bool:
-        """Expand or collapse the compact orb status panel."""
+        """Expand or collapse the compact orb status panel while keeping it inside monitor work areas."""
         cfg = settings or {}
         with self._lock:
             self._panel_expanded = bool(expanded)
+            self._default_mode_applied = True
             visible = self._is_visible
         if visible:
             self._apply_geometry(cfg)
         return bool(expanded)
 
     def destroy(self) -> None:
-        """Cleanly destroy the floating orb window on application shutdown."""
+        """Cleanly stop any active drag thread and destroy the floating orb window."""
         with self._lock:
+            self._drag_stop_event.set()
+            drag_thread = self._drag_thread
+            self._drag_thread = None
+            self._is_dragging = False
             win = self._window
             self._window = None
             self._is_visible = False
             self._panel_expanded = False
             self._destroyed = True
+        if drag_thread is not None and drag_thread.is_alive() and drag_thread is not threading.current_thread():
+            drag_thread.join(timeout=0.5)
         if win is not None:
             destroy_fn = getattr(win, "destroy", None)
             if callable(destroy_fn):

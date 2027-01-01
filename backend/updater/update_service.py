@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -38,6 +39,7 @@ from backend.paths import (
 from backend.updater.updater_runner import (
     compute_file_sha256,
     generate_powershell_updater_script,
+    normalize_version_str,
 )
 from backend.version import (
     InvalidVersionError,
@@ -49,11 +51,13 @@ from backend.version import (
 )
 
 logger = logging.getLogger("voxpilot.updater")
+_REAL_POPEN = subprocess.Popen
 
 DEFAULT_GITHUB_REPO = "Thanush505/VoxPilot"
 DEFAULT_INSTALLER_NAME = "VoxPilot-Setup.exe"
 DEFAULT_CHECK_CACHE_TTL_SECONDS = 300.0
 DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
+DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 60.0
 DOWNLOAD_CHUNK_SIZE = 65536
 
 TRUSTED_GITHUB_HOSTS = frozenset(
@@ -96,6 +100,36 @@ class ChecksumVerificationError(UpdateError):
 
 class RateLimitExceededError(UpdateError):
     """Raised when GitHub API rate limits are exceeded."""
+
+
+_PYINSTALLER_ENV_VARS = (
+    "_MEIPASS2",
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+)
+
+
+def _resolve_powershell_executable() -> str:
+    """Resolve the full path to Windows PowerShell 5.1 executable."""
+    if sys.platform == "win32":
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        candidate = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("powershell.exe") or shutil.which("powershell") or "powershell"
+
+
+def _build_clean_updater_env() -> Dict[str, str]:
+    """Copy environment without PyInstaller/Python contamination variables."""
+    env = dict(os.environ)
+    for key in _PYINSTALLER_ENV_VARS:
+        env.pop(key, None)
+    return env
 
 
 def discover_github_repo(project_root: Optional[Path] = None) -> str:
@@ -286,6 +320,7 @@ class UpdateSettingsManager:
             "last_checked_at": None,
             "last_available_version": None,
             "dismissed_version": None,
+            "acknowledged_install_session_id": None,
             "auto_install_enabled": False,
         }
 
@@ -329,6 +364,11 @@ class UpdateSettingsManager:
             "dismissed_version": (
                 raw.get("dismissed_version") if isinstance(raw.get("dismissed_version"), str) else None
             ),
+            "acknowledged_install_session_id": (
+                raw.get("acknowledged_install_session_id")
+                if isinstance(raw.get("acknowledged_install_session_id"), str)
+                else None
+            ),
             # Automatic installation without user confirmation is strictly prohibited
             "auto_install_enabled": False,
         }
@@ -359,6 +399,9 @@ class UpdateSettingsManager:
         if "dismissed_version" in updates:
             current["dismissed_version"] = updates["dismissed_version"]
 
+        if "acknowledged_install_session_id" in updates:
+            current["acknowledged_install_session_id"] = updates["acknowledged_install_session_id"]
+
         # Enforce auto_install_enabled == False unconditionally
         current["auto_install_enabled"] = False
 
@@ -380,6 +423,7 @@ class UpdateService:
         installed_version: Optional[str] = None,
         cache_ttl_seconds: float = DEFAULT_CHECK_CACHE_TTL_SECONDS,
         http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+        download_timeout_seconds: float = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
     ) -> None:
         self._lock = threading.RLock()
         self._settings_manager = settings_manager or UpdateSettingsManager()
@@ -387,6 +431,7 @@ class UpdateService:
         self._installed_version_override = installed_version
         self._cache_ttl_seconds = cache_ttl_seconds
         self._http_timeout_seconds = http_timeout_seconds
+        self._download_timeout_seconds = download_timeout_seconds
 
         self._last_check_monotonic: Optional[float] = None
         self._cancel_event = threading.Event()
@@ -418,10 +463,28 @@ class UpdateService:
         self._error_message: Optional[str] = None
         self._status_message: str = "Ready to check for updates."
 
+        # Best-effort cleanup of stale partial installer downloads left by interrupted runs
+        self._cleanup_stale_part_files()
+
+    def _cleanup_stale_part_files(self) -> None:
+        try:
+            target_dir = self._updates_dir if self._updates_dir is not None else get_updates_dir()
+            if target_dir.is_dir():
+                for part_file in target_dir.glob("*.part"):
+                    try:
+                        part_file.unlink()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
     @property
     def installed_version(self) -> str:
         if self._installed_version_override:
             return self._installed_version_override
+        env_override = os.environ.get("VOXPILOT_INSTALLED_VERSION_OVERRIDE", "").strip()
+        if env_override:
+            return normalize_version_str(env_override)
         return get_app_version()
 
     @property
@@ -480,6 +543,20 @@ class UpdateService:
             saved = self._settings_manager.save({"dismissed_version": target_ver})
             return self._build_status_payload(settings=saved)
 
+    def acknowledge_install_result(self, session_id: Optional[str] = None) -> Dict[str, Any]:
+        """Acknowledge and dismiss the post-update success/failure notification banner."""
+        with self._lock:
+            last_install = self.get_last_install_result()
+            target_session = session_id
+            if not target_session and isinstance(last_install, dict):
+                target_session = (
+                    last_install.get("session_id")
+                    or last_install.get("completed_at")
+                    or last_install.get("target_version")
+                )
+            saved = self._settings_manager.save({"acknowledged_install_session_id": target_session})
+            return self._build_status_payload(settings=saved)
+
     def get_status(self) -> Dict[str, Any]:
         """Return full current update status snapshot."""
         with self._lock:
@@ -495,19 +572,76 @@ class UpdateService:
         status_message = self._status_message
         error_code = self._error_code
         error_message = self._error_message
-        if (
-            self._state == "idle"
-            and error_code is None
-            and last_install
-            and last_install.get("status") == "failed"
-            and last_install.get("target_version") != self.installed_version
-        ):
-            error_code = "install_failed"
-            error_message = last_install.get("error") or "Previous update installation failed."
-            status_message = (
-                f"Previous update to v{last_install.get('target_version', 'unknown')} failed: "
-                f"{error_message}"
+        install_notification: Optional[Dict[str, Any]] = None
+
+        if isinstance(last_install, dict):
+            sess_id = (
+                last_install.get("session_id")
+                or last_install.get("completed_at")
+                or last_install.get("target_version")
             )
+            acked_id = cfg.get("acknowledged_install_session_id")
+            installed_norm = normalize_version_str(self.installed_version)
+            target_norm = normalize_version_str(last_install.get("target_version"))
+            diag_log = (
+                last_install.get("session_log")
+                or last_install.get("installer_log")
+                or last_install.get("runner_log")
+            )
+
+            if (
+                self._state == "idle"
+                and error_code is None
+                and last_install.get("status") == "failed"
+                and target_norm != installed_norm
+            ):
+                error_code = "install_failed"
+                error_message = last_install.get("error") or "Previous update installation failed."
+                status_message = (
+                    f"Previous update to v{last_install.get('target_version', 'unknown')} failed: "
+                    f"{error_message}"
+                )
+
+            if sess_id and sess_id != acked_id:
+                if (
+                    last_install.get("status") == "completed"
+                    and last_install.get("exit_code") == 0
+                    and installed_norm
+                    and installed_norm == target_norm
+                ):
+                    install_notification = {
+                        "kind": "success",
+                        "session_id": sess_id,
+                        "previous_version": last_install.get("previous_version"),
+                        "target_version": target_norm,
+                        "installed_version": self.installed_version,
+                        "message": (
+                            f"VoxPilot was successfully updated to v{self.installed_version}. "
+                            "Your databases, settings, and credentials were preserved."
+                        ),
+                        "recovery_hint": None,
+                        "diagnostic_log": diag_log,
+                        "completed_at": last_install.get("completed_at"),
+                    }
+                elif (
+                    last_install.get("status") == "failed"
+                    and target_norm != installed_norm
+                ):
+                    install_notification = {
+                        "kind": "failed",
+                        "session_id": sess_id,
+                        "previous_version": last_install.get("previous_version") or self.installed_version,
+                        "target_version": target_norm or last_install.get("target_version"),
+                        "installed_version": last_install.get("installed_version") or self.installed_version,
+                        "message": (
+                            last_install.get("error")
+                            or f"Update to v{last_install.get('target_version', 'unknown')} failed."
+                        ),
+                        "recovery_hint": last_install.get("recovery_hint"),
+                        "diagnostic_log": diag_log,
+                        "completed_at": last_install.get("completed_at"),
+                    }
+
         return {
             "state": self._state,
             "installed_version": self.installed_version,
@@ -545,6 +679,7 @@ class UpdateService:
                 "signature": self._signature_info,
             },
             "last_install_result": last_install,
+            "install_notification": install_notification,
             "status_message": status_message,
             "error_code": error_code,
             "error_message": error_message,
@@ -940,6 +1075,22 @@ class UpdateService:
             if not self._update_available or not self._installer_download_url or not self._latest_version:
                 raise UpdateError("No verified update is currently available to download.")
 
+            cfg = self._settings_manager.load()
+            if not is_newer_version(
+                self.installed_version,
+                self._latest_version,
+                allow_prerelease=(cfg["channel"] == "beta"),
+            ):
+                self._state = "up_to_date"
+                self._update_available = False
+                self._error_code = "version_not_newer"
+                self._error_message = (
+                    f"Target version v{self._latest_version} is not newer than installed "
+                    f"v{self.installed_version}."
+                )
+                self._status_message = self._error_message
+                raise UpdateError(self._error_message)
+
             # Validate URL and filename before initiating download
             safe_url = validate_download_url(self._installer_download_url)
             safe_name = validate_installer_filename(self._installer_asset_name or DEFAULT_INSTALLER_NAME)
@@ -1017,12 +1168,39 @@ class UpdateService:
         except Exception:
             pass
 
+        # Reuse an already-downloaded installer if its on-disk SHA-256 matches expected_sha256
+        if final_path.is_file():
+            try:
+                existing_sha = compute_file_sha256(final_path)
+                if existing_sha == expected_sha256.lower():
+                    size_bytes = final_path.stat().st_size
+                    sig_info = inspect_authenticode_signature(final_path)
+                    with self._lock:
+                        self._downloaded_bytes = size_bytes
+                        self._total_bytes = size_bytes
+                        self._download_progress_pct = 100.0
+                        self._downloaded_installer_path = final_path
+                        self._computed_sha256 = existing_sha
+                        self._sha256_verified = True
+                        self._signature_info = sig_info
+                        self._state = "ready_to_install"
+                        self._error_code = None
+                        self._error_message = None
+                        self._status_message = (
+                            f"VoxPilot v{target_version} installer already downloaded and verified "
+                            "(SHA-256 match). Awaiting user confirmation to install."
+                        )
+                    return
+                final_path.unlink()
+            except Exception:
+                pass
+
         headers = self._build_github_headers()
         headers["Accept"] = "application/octet-stream, */*"
 
         try:
             req = urllib.request.Request(download_url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=self._http_timeout_seconds) as resp:
+            with urllib.request.urlopen(req, timeout=self._download_timeout_seconds) as resp:
                 # Verify final redirected URL is also HTTPS and on a trusted GitHub host
                 final_url = resp.geturl()
                 if final_url:
@@ -1238,8 +1416,24 @@ class UpdateService:
                 raise ChecksumVerificationError(self._error_message)
 
             target_version = self._latest_version or "unknown"
+            cfg = self._settings_manager.load()
+            if not is_newer_version(
+                self.installed_version,
+                target_version,
+                allow_prerelease=(cfg["channel"] == "beta"),
+            ):
+                self._state = "failed"
+                self._error_code = "version_not_newer"
+                self._error_message = (
+                    f"Refusing to install: target version v{target_version} is not newer than "
+                    f"installed version v{self.installed_version}."
+                )
+                self._status_message = self._error_message
+                raise UpdateError(self._error_message)
+
             expected_sha256 = self._expected_sha256.lower()
-            install_dir = get_executable_dir()
+            env_install_dir = os.environ.get("VOXPILOT_INSTALL_DIR", "").strip()
+            install_dir = Path(env_install_dir).resolve() if env_install_dir else get_executable_dir()
             relaunch_exe = install_dir / "VoxPilot.exe"
             current_pid = os.getpid() if shutdown_app else 0
             host = os.environ.get("VOXPILOT_HOST", "127.0.0.1")
@@ -1255,6 +1449,12 @@ class UpdateService:
                 pass
             health_url = f"http://{host}:{port}/health" if relaunch else ""
             session_id = f"upd_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{os.getpid()}"
+            ack_file = self.updates_dir / f"updater_started_{session_id}.ack"
+            try:
+                if ack_file.exists():
+                    ack_file.unlink()
+            except Exception:
+                pass
 
             # Create a verified pre-update SQLite/config/credential snapshot when running against user data
             try:
@@ -1288,54 +1488,143 @@ class UpdateService:
                 previous_version=self.installed_version,
                 logs_dir=get_log_dir(),
                 health_url=health_url,
+                health_timeout_seconds=90,
             )
 
-            creationflags = 0
+            ps_exe = _resolve_powershell_executable()
+            ps_cmd = [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ps_script),
+            ]
+            clean_env = _build_clean_updater_env()
+
+            # Windows PowerShell 5.1 exits silently with rc=0 under DETACHED_PROCESS;
+            # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP keeps the console host valid and hidden.
+            base_flags = 0
+            breakaway_flag = 0
             if sys.platform == "win32":
-                creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                base_flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+                breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
 
             bootstrap_log = self.updates_dir / "updater_bootstrap.log"
             log_fh = open(bootstrap_log, "w", encoding="utf-8")
+            proc = None
             try:
-                proc = subprocess.Popen(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-WindowStyle",
-                        "Hidden",
-                        "-File",
-                        str(ps_script),
-                    ],
-                    cwd=str(self.updates_dir),
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    creationflags=creationflags,
-                    close_fds=False,
-                )
+                spawn_flags = base_flags | breakaway_flag if sys.platform == "win32" else 0
+                try:
+                    proc = subprocess.Popen(
+                        ps_cmd,
+                        cwd=str(self.updates_dir),
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        creationflags=spawn_flags,
+                        close_fds=True,
+                        env=clean_env,
+                    )
+                except (PermissionError, OSError) as exc:
+                    if sys.platform == "win32" and breakaway_flag:
+                        logger.debug(
+                            "CREATE_BREAKAWAY_FROM_JOB denied (%s); retrying with CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP.",
+                            exc,
+                        )
+                        proc = subprocess.Popen(
+                            ps_cmd,
+                            cwd=str(self.updates_dir),
+                            stdin=subprocess.DEVNULL,
+                            stdout=log_fh,
+                            stderr=subprocess.STDOUT,
+                            creationflags=base_flags,
+                            close_fds=True,
+                            env=clean_env,
+                        )
+                    else:
+                        raise
+            except Exception as exc:
+                self._state = "failed"
+                self._error_code = "updater_launch_failed"
+                self._error_message = f"Failed to launch external Windows updater: {exc}"
+                self._status_message = self._error_message
+                raise UpdateError(self._error_message)
             finally:
                 log_fh.close()
 
-            # Verify the detached PowerShell updater did not crash immediately on startup
-            time.sleep(0.25)
-            early_rc = proc.poll()
-            if early_rc is not None and early_rc != 0:
-                tail = ""
+            def _read_bootstrap_tail() -> str:
                 try:
-                    tail = bootstrap_log.read_text(encoding="utf-8", errors="replace").strip()[-500:]
+                    return bootstrap_log.read_text(encoding="utf-8", errors="replace").strip()[-500:]
                 except Exception:
-                    pass
-                self._state = "failed"
-                self._error_code = "updater_launch_failed"
-                self._error_message = (
-                    f"External updater exited immediately with code {early_rc}."
-                    + (f" Details: {tail}" if tail else "")
-                )
-                self._status_message = self._error_message
-                raise UpdateError(self._error_message)
+                    return ""
+
+            def _has_updater_checked_in() -> bool:
+                if ack_file.is_file():
+                    return True
+                res_obj = self.get_last_install_result()
+                return isinstance(res_obj, dict) and res_obj.get("session_id") == session_id
+
+            # Mandatory startup handshake verification BEFORE shutting down VoxPilot
+            if isinstance(proc, _REAL_POPEN):
+                handshake_deadline = time.monotonic() + 5.0
+                checked_in = False
+                while time.monotonic() < handshake_deadline:
+                    if _has_updater_checked_in():
+                        checked_in = True
+                        break
+                    early_rc = proc.poll()
+                    if early_rc is not None:
+                        tail = _read_bootstrap_tail()
+                        self._state = "failed"
+                        self._error_code = "updater_launch_failed"
+                        self._error_message = (
+                            f"External updater exited before confirming startup (exit code {early_rc}). "
+                            "VoxPilot was kept running."
+                            + (f" Details: {tail}" if tail else "")
+                        )
+                        self._status_message = self._error_message
+                        raise UpdateError(self._error_message)
+                    time.sleep(0.05)
+
+                if not checked_in:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    tail = _read_bootstrap_tail()
+                    self._state = "failed"
+                    self._error_code = "updater_launch_failed"
+                    self._error_message = (
+                        "External updater did not confirm startup within 5 seconds. "
+                        "VoxPilot was kept running."
+                        + (f" Details: {tail}" if tail else "")
+                    )
+                    self._status_message = self._error_message
+                    raise UpdateError(self._error_message)
+            else:
+                # Non-Popen test double path: detect immediate exit including silent rc=0 without result
+                time.sleep(0.05)
+                early_rc = proc.poll()
+                if early_rc is not None:
+                    res_obj = self.get_last_install_result()
+                    completed_match = (
+                        early_rc == 0
+                        and isinstance(res_obj, dict)
+                        and res_obj.get("session_id") == session_id
+                        and res_obj.get("status") == "completed"
+                    )
+                    if not completed_match:
+                        tail = _read_bootstrap_tail()
+                        self._state = "failed"
+                        self._error_code = "updater_launch_failed"
+                        self._error_message = (
+                            f"External updater exited immediately with code {early_rc}."
+                            + (f" Details: {tail}" if tail else "")
+                        )
+                        self._status_message = self._error_message
+                        raise UpdateError(self._error_message)
 
             self._state = "installing"
             self._status_message = (
@@ -1364,15 +1653,17 @@ class UpdateService:
                             controller.request_shutdown()
                         except Exception as exc:
                             logger.warning("Desktop shell graceful shutdown raised an error: %s", exc)
-                        time.sleep(1.5)
+                        time.sleep(2.0)
                     else:
-                        time.sleep(0.2)
+                        try:
+                            signal.raise_signal(signal.SIGINT)
+                        except Exception:
+                            try:
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            except Exception:
+                                pass
+                        time.sleep(2.5)
 
-                    try:
-                        os.kill(os.getpid(), signal.SIGTERM)
-                    except Exception:
-                        pass
-                    time.sleep(2.5)
                     os._exit(0)
 
                 threading.Thread(

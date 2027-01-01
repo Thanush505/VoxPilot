@@ -990,6 +990,15 @@ class DesktopShellController:
 
                 vs = get_shared_voice_service()
                 vs.register_orb_listener(self._orb_controller.sync_state)
+                self._orb_controller.set_position_commit_callback(
+                    lambda x, y, corner: vs.update_config(
+                        {
+                            "floating_orb_corner": corner,
+                            "floating_orb_x": int(x),
+                            "floating_orb_y": int(y),
+                        }
+                    )
+                )
                 self._orb_controller.load_url(f"{self.base_url}/?orb=1")
                 self._orb_controller.sync_state(vs.phase, vs.is_active, vs.settings_manager.get_settings())
             except Exception as orb_exc:

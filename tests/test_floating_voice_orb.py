@@ -20,6 +20,10 @@ from backend.desktop.floating_orb import (
     apply_no_activate_topmost_style,
     apply_orb_window_bounds,
     apply_rounded_window_shape,
+    apply_window_opacity,
+    clamp_rect_to_monitors,
+    compute_eased_positions,
+    compute_edge_snap_position,
     compute_orb_position,
     compute_orb_window_rect,
     scale_logical_size,
@@ -269,7 +273,7 @@ class TestFloatingOrbWindowController:
 
     def test_compact_and_expanded_fit_across_resolutions_and_dpi(self):
         assert ORB_COLLAPSED_SIZE == (228, 60)
-        assert ORB_EXPANDED_SIZE == (308, 296)
+        assert ORB_EXPANDED_SIZE == (320, 356)
         for dpi in (96, 120, 144, 192):  # 100%, 125%, 150%, 200%
             for width, height in ((1280, 720), (1920, 1040), (2560, 1392), (3840, 2120)):
                 mons = [
@@ -451,3 +455,215 @@ class TestVoiceShortcutAndStateSync:
         with patch.object(svc.hotkey_listener, "stop") as mock_stop_hk:
             svc.shutdown()
             assert mock_stop_hk.called
+
+
+class TestDraggingSnappingOpacityAndPersistence:
+    """Verify free dragging, negative/disconnected monitor recovery, edge snapping, opacity, and new settings."""
+
+    def test_negative_above_and_disconnected_monitor_recovery(self):
+        # Secondary monitor positioned above primary monitor (negative Y)
+        mons_dual = [
+            MonitorWorkArea(index=0, left=0, top=0, right=1920, bottom=1040, is_primary=True, dpi=96),
+            MonitorWorkArea(index=1, left=-1920, top=-1080, right=0, bottom=0, is_primary=False, dpi=96),
+        ]
+        w, h = ORB_COLLAPSED_SIZE
+        cx, cy, mon, recovered = clamp_rect_to_monitors(-1200, -500, w, h, monitors=mons_dual)
+        assert recovered is False
+        assert mon.index == 1
+        assert cx == -1200 and cy == -500
+
+        # Simulate disconnecting secondary monitor -> recovers cleanly onto primary monitor work area
+        mons_single = [mons_dual[0]]
+        rx, ry, rmon, was_rec = clamp_rect_to_monitors(-1200, -500, w, h, monitors=mons_single)
+        assert was_rec is True
+        assert rmon.is_primary is True
+        assert 20 <= rx <= 1920 - w - 20
+        assert 20 <= ry <= 1040 - h - 20
+
+    def test_edge_snapping_and_eased_animation_positions(self):
+        mon = MonitorWorkArea(index=0, left=0, top=0, right=1920, bottom=1040, is_primary=True, dpi=96)
+        w, h = ORB_COLLAPSED_SIZE
+        # Near left edge
+        assert compute_edge_snap_position(100, 400, w, h, mon, margin=20) == (20, 400)
+        # Near right edge
+        assert compute_edge_snap_position(1650, 400, w, h, mon, margin=20) == (1920 - w - 20, 400)
+        # Near top edge
+        assert compute_edge_snap_position(900, 45, w, h, mon, margin=20) == (900, 20)
+        # Near bottom edge
+        assert compute_edge_snap_position(900, 950, w, h, mon, margin=20) == (900, 1040 - h - 20)
+
+        steps = compute_eased_positions((100, 400), (20, 400), steps=10)
+        assert len(steps) == 10
+        assert steps[-1] == (20, 400)
+        assert compute_eased_positions((100, 400), (20, 400), steps=1) == [(20, 400)]
+
+    def test_apply_window_opacity_uses_layered_alpha_not_colorkey(self):
+        fake_user32 = MagicMock()
+        fake_user32.GetWindowLongW.return_value = 0
+        fake_user32.SetLayeredWindowAttributes.return_value = True
+        with patch("ctypes.windll", create=True) as mock_windll:
+            mock_windll.user32 = fake_user32
+            assert apply_window_opacity(9876, 0.80) is True
+            ex_style = fake_user32.SetWindowLongW.call_args.args[2]
+            assert ex_style & 0x00080000  # WS_EX_LAYERED
+            assert ex_style & 0x08000000  # WS_EX_NOACTIVATE
+            assert ex_style & 0x00000080  # WS_EX_TOOLWINDOW
+            assert ex_style & 0x00000008  # WS_EX_TOPMOST
+            call_args = fake_user32.SetLayeredWindowAttributes.call_args.args
+            assert call_args[0] == 9876
+            assert call_args[2] == int(round(0.80 * 255))
+            assert call_args[3] == 0x02  # LWA_ALPHA only (no LWA_COLORKEY!)
+
+    def test_drag_lifecycle_commits_position_and_respects_snap(self):
+        orb = FloatingOrbController()
+        orb.attach_window(MagicMock())
+        committed = []
+        orb.set_position_commit_callback(lambda x, y, c: committed.append((x, y, c)))
+        mons = [MonitorWorkArea(index=0, left=0, top=0, right=1920, bottom=1040, is_primary=True, dpi=96)]
+
+        with (
+            patch("backend.desktop.floating_orb.find_orb_window_hwnd", return_value=55555),
+            patch("backend.desktop.floating_orb.get_win32_cursor_pos", return_value=(520, 320)),
+            patch("backend.desktop.floating_orb.get_win32_window_rect", return_value=(500, 300, 728, 360)),
+            patch("backend.desktop.floating_orb.is_win32_lbutton_down", return_value=False),
+            patch("backend.desktop.floating_orb.get_display_monitors", return_value=mons),
+            patch("backend.desktop.floating_orb.apply_no_activate_topmost_style"),
+            patch.object(orb, "_move_hwnd_no_activate"),
+        ):
+            start = orb.begin_drag({"floating_orb_snap_to_edge": True, "floating_orb_animations": False})
+            assert start["dragging"] is True
+            assert orb._drag_anchor_offset == (20, 20)  # Zero jump grab offset
+
+            moved = orb.move_drag(120, 400)
+            assert moved["x"] == 120 and moved["y"] == 400
+
+            done = orb.end_drag({"floating_orb_snap_to_edge": True, "floating_orb_animations": False}, x=120, y=400)
+            assert done["snapped"] is True
+            assert done["x"] == 20 and done["y"] == 400
+            assert done["corner"] == "custom"
+            assert committed[-1] == (20, 400, "custom")
+
+    def test_new_orb_settings_persist_across_restart(self, tmp_path: Path):
+        cfg_file = tmp_path / "voice_settings.json"
+        mgr1 = VoiceSettingsManager(config_path=cfg_file)
+        mgr1.save({
+            "floating_orb_snap_to_edge": True,
+            "floating_orb_opacity": 0.82,
+            "floating_orb_default_mode": "expanded",
+            "floating_orb_dynamic_enabled": False,
+            "floating_orb_live_visualization": False,
+            "floating_orb_animation_intensity": "expressive",
+            "floating_orb_respect_reduced_motion": False,
+            "floating_orb_corner": "custom",
+            "floating_orb_x": -400,
+            "floating_orb_y": 150,
+        })
+
+        mgr2 = VoiceSettingsManager(config_path=cfg_file)
+        s = mgr2.get_settings()
+        assert s["floating_orb_snap_to_edge"] is True
+        assert s["floating_orb_opacity"] == 0.82
+        assert s["floating_orb_default_mode"] == "expanded"
+        assert s["floating_orb_dynamic_enabled"] is False
+        assert s["floating_orb_live_visualization"] is False
+        assert s["floating_orb_animation_intensity"] == "expressive"
+        assert s["floating_orb_respect_reduced_motion"] is False
+        assert s["floating_orb_corner"] == "custom"
+        assert s["floating_orb_x"] == -400
+        assert s["floating_orb_y"] == 150
+
+        # Invalid opacity clamps cleanly; invalid mode/intensity raises ValueError
+        mgr2.save({"floating_orb_opacity": 0.1})
+        assert mgr2.get_settings()["floating_orb_opacity"] == 0.55
+        with pytest.raises(ValueError):
+            mgr2.save({"floating_orb_default_mode": "huge"})
+        with pytest.raises(ValueError):
+            mgr2.save({"floating_orb_animation_intensity": "turbo"})
+
+    def test_real_tts_telemetry_computation_and_inactive_zero_reset(self):
+        import numpy as np
+        from backend.voice.voice_pipeline import VoicePipeline
+
+        pipe = object.__new__(VoicePipeline)
+        pipe._tts_lock = threading.Lock()
+        pipe._is_speaking = False
+        pipe._tts_audio = None
+        pipe._tts_sample_rate = 22050
+        pipe._tts_started_monotonic = 0.0
+
+        # Inactive TTS must report all zeros
+        idle_tel = pipe.get_tts_telemetry()
+        assert idle_tel["rms_level"] == 0.0
+        assert idle_tel["is_speech"] is False
+        assert all(v == 0.0 for v in idle_tel["bands"])
+
+        # Active sine waveform produces real non-zero RMS and FFT bands
+        t = np.linspace(0, 0.5, 11025, endpoint=False, dtype=np.float32)
+        tone = 0.35 * np.sin(2.0 * np.pi * 440.0 * t)
+        with pipe._tts_lock:
+            pipe._tts_audio = tone
+            pipe._tts_sample_rate = 22050
+            pipe._tts_started_monotonic = time.monotonic()
+            pipe._is_speaking = True
+        active_tel = pipe.get_tts_telemetry()
+        assert active_tel["rms_level"] > 0.1
+        assert active_tel["is_speech"] is True
+        assert max(active_tel["bands"]) > 0.1
+
+        # stop_speaking resets telemetry immediately
+        with patch("backend.voice.voice_pipeline.sd.stop"):
+            pipe.stop_speaking()
+        stopped_tel = pipe.get_tts_telemetry()
+        assert pipe.is_speaking is False
+        assert stopped_tel["rms_level"] == 0.0
+        assert all(v == 0.0 for v in stopped_tel["bands"])
+
+    def test_orb_drag_and_reset_fastapi_endpoints(self, tmp_path: Path):
+        from fastapi.testclient import TestClient
+        from backend.main import app
+        from backend.desktop.shell import get_shared_desktop_controller, set_shared_desktop_controller
+
+        pipeline = MagicMock()
+        pipeline.recorder = MagicMock()
+        pipeline.tts = MagicMock()
+        pipeline.tts.model_path = Path("en_US-lessac-medium.onnx")
+        svc = _make_voice_service(tmp_path, pipeline)
+
+        desktop = DesktopShellController(port=8765)
+        desktop.orb_controller.attach_window(MagicMock())
+        prev_desktop = get_shared_desktop_controller()
+        set_shared_desktop_controller(desktop)
+        try:
+            with (
+                patch("backend.api.agent.get_shared_voice_service", return_value=svc),
+                patch("backend.desktop.floating_orb.find_orb_window_hwnd", return_value=None),
+                patch("backend.desktop.floating_orb.get_display_monitors", return_value=[
+                    MonitorWorkArea(index=0, left=0, top=0, right=1920, bottom=1040, is_primary=True, dpi=96)
+                ]),
+            ):
+                client = TestClient(app)
+                auth_headers = {"X-VoxPilot-Desktop-Token": desktop.session_token}
+                s_res = client.post("/agent/voice/orb/drag/start", headers=auth_headers)
+                assert s_res.status_code == 200
+                assert s_res.json()["dragging"] is True
+
+                m_res = client.post("/agent/voice/orb/drag/move", json={"x": 420, "y": 260}, headers=auth_headers)
+                assert m_res.status_code == 200
+                assert m_res.json()["x"] == 420 and m_res.json()["y"] == 260
+
+                e_res = client.post("/agent/voice/orb/drag/end", json={"x": 420, "y": 260}, headers=auth_headers)
+                assert e_res.status_code == 200
+                assert e_res.json()["corner"] == "custom"
+                assert svc.settings_manager.get_settings()["floating_orb_x"] == 420
+
+                p_res = client.post("/agent/voice/orb/panel", json={"expanded": True, "persist": True}, headers=auth_headers)
+                assert p_res.status_code == 200
+                assert svc.settings_manager.get_settings()["floating_orb_default_mode"] == "expanded"
+
+                r_res = client.post("/agent/voice/orb/reset-position", headers=auth_headers)
+                assert r_res.status_code == 200
+                assert r_res.json()["settings"]["floating_orb_corner"] == "bottom_right"
+                assert r_res.json()["settings"]["floating_orb_x"] is None
+        finally:
+            set_shared_desktop_controller(prev_desktop)
+            desktop.stop()

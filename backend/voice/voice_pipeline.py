@@ -1,7 +1,10 @@
 
 import os
+import threading
+import time
 import uuid
 from pathlib import Path
+import numpy as np
 import sounddevice as sd
 import soundfile as sf
 from dotenv import load_dotenv
@@ -95,6 +98,11 @@ class VoicePipeline:
 
         self.output_directory = get_voice_temp_dir()
         self.output_directory.mkdir(parents=True, exist_ok=True)
+        self._tts_lock = threading.Lock()
+        self._is_speaking = False
+        self._tts_audio: Optional[np.ndarray] = None
+        self._tts_sample_rate: int = 22050
+        self._tts_started_monotonic: float = 0.0
 
         self.exit_phrases = [
             "exit voxpilot",
@@ -261,13 +269,56 @@ class VoicePipeline:
 
         return response
 
-    def speak(self, text, cleanup_temp_file=True):
+    @property
+    def is_speaking(self) -> bool:
+        """Return True only while TTS audio playback is genuinely active."""
+        with self._tts_lock:
+            return self._is_speaking
+
+    def get_tts_telemetry(self) -> dict:
+        """Compute live RMS, peak, and 16-band FFT telemetry from active TTS PCM playback.
+
+        Reuses AudioRecorder.compute_audio_telemetry with zero extra threads or audio buffers.
+        Returns calm zeros when TTS playback is inactive.
+        """
+        with self._tts_lock:
+            if not self._is_speaking or self._tts_audio is None or self._tts_sample_rate <= 0:
+                return {
+                    "rms_level": 0.0,
+                    "peak_level": 0.0,
+                    "is_speech": False,
+                    "bands": [0.0] * 16,
+                }
+            audio = self._tts_audio
+            sr = self._tts_sample_rate
+            elapsed = max(0.0, time.monotonic() - self._tts_started_monotonic)
+
+        cursor = int(elapsed * sr)
+        if cursor >= audio.size:
+            return {
+                "rms_level": 0.0,
+                "peak_level": 0.0,
+                "is_speech": False,
+                "bands": [0.0] * 16,
+            }
+        end_idx = min(audio.size, cursor + 512)
+        window = audio[cursor:end_idx]
+        rms, peak, bands = AudioRecorder.compute_audio_telemetry(window, band_count=16)
+        return {
+            "rms_level": round(float(rms), 5),
+            "peak_level": round(float(peak), 5),
+            "is_speech": bool(rms > 0.008),
+            "bands": bands,
+        }
+
+    def speak(self, text, cleanup_temp_file=True, on_playback_start=None, on_playback_end=None):
         if not text or not text.strip():
             return
 
         output_path = self.output_directory / "response.wav"
 
         print("\nVoxPilot is speaking...")
+        started_cb_called = False
         try:
             self.tts.text_to_speech(
                 text,
@@ -278,12 +329,38 @@ class VoicePipeline:
                 str(output_path),
                 dtype="float32"
             )
+            mono_audio = np.asarray(audio, dtype=np.float32)
+            if mono_audio.ndim > 1:
+                mono_audio = np.mean(mono_audio, axis=1)
+            mono_audio = mono_audio.reshape(-1)
+
+            with self._tts_lock:
+                self._tts_audio = mono_audio
+                self._tts_sample_rate = int(sample_rate)
+                self._tts_started_monotonic = time.monotonic()
+                self._is_speaking = True
+
+            if callable(on_playback_start):
+                started_cb_called = True
+                try:
+                    on_playback_start()
+                except Exception:
+                    pass
 
             sd.play(audio, sample_rate)
             sd.wait()
 
             print("Speech playback completed.")
         finally:
+            with self._tts_lock:
+                self._is_speaking = False
+                self._tts_audio = None
+                self._tts_started_monotonic = 0.0
+            if started_cb_called and callable(on_playback_end):
+                try:
+                    on_playback_end()
+                except Exception:
+                    pass
             if cleanup_temp_file and output_path.exists():
                 try:
                     output_path.unlink()
@@ -291,7 +368,11 @@ class VoicePipeline:
                     pass
 
     def stop_speaking(self):
-        """Immediately halt active speaker playback."""
+        """Immediately halt active speaker playback and clear TTS telemetry."""
+        with self._tts_lock:
+            self._is_speaking = False
+            self._tts_audio = None
+            self._tts_started_monotonic = 0.0
         try:
             sd.stop()
         except Exception:
