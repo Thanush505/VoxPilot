@@ -6,6 +6,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.5.6] - 2027-01-01
+
+### Added
+- **Advanced AI Provider Manager & OpenRouter Integration:** Upgraded the AI Providers & BYOK Credentials page into a 6-provider manager supporting **Local Ollama** (default), **OpenAI**, **Anthropic Claude**, **Google Gemini**, **OpenRouter** (`https://openrouter.ai/api/v1`), and **Custom OpenAI-Compatible** endpoints.
+  - Live OpenRouter authentication check (`/auth/key`), cached model catalogue discovery (`/models` with pricing, context length, and capability tags), manual unlisted model ID entry, favourites, and recently used models.
+  - Custom OpenAI-Compatible provider with display name, strict SSRF/URL validation (`validate_custom_provider_url` requiring HTTPS and blocking local/private/metadata IPs by default, with explicit opt-in for trusted private LAN endpoints while continuing to block link-local/metadata ranges), and DPAPI-encrypted custom HTTP headers.
+- **Multiple API Keys Per Provider:** Added a per-provider DPAPI-encrypted API Key Manager (`byok:<profile>:<vendor>:<key_id>`) with automatic migration for legacy 3-part blobs, custom key names, default/active key switching, individual key validation persistence, disable/re-enable (blocking generation without silent fallback), on-demand masked ID reveal, and confirmed deletion.
+
+### Fixed
+- **Floating Voice Orb Compact Rendering, DWM Shaping & DPI Scaling:** Switched away from broken `transparent=True` / `shadow=False` PyWebView WinForms behavior and logical-pixel `CreateRoundRectRgn` clipping to native Windows 11 DWM rounded corners (`DWMWCP_ROUND`) and drop shadows (`shadow=True`, `transparent=False`, `DWMSBT_NONE`), per-monitor DPI scaling (`GetDpiForMonitor`), 64-bit-safe atomic Win32 `SetWindowPos` bounds (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`), PID-scoped HWND resolution, and redesigned compact (`228×60`) and expanded (`308×296`) dark-themed UI.
+
+### Changed
+- **Always-on Display & Settings UI Refinements:** Added live Always-on Display and voice-state status pills, refined toggle controls, and updated dashboard/applications page formatting.
+
+---
+
 ## [0.5.5] - 2026-11-19
 
 ### Added

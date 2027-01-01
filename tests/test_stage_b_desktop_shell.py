@@ -359,8 +359,10 @@ def test_desktop_shell_controller_with_mocked_pywebview(monkeypatch, tmp_path):
             rc = controller.run(app)
 
         assert rc == 0
-        assert len(created_windows) == 1
+        assert len(created_windows) == 2
         win = created_windows[0]
+        orb_win = created_windows[1]
+        assert orb_win.kwargs["title"] == "VoxPilot Voice Orb"
         assert win.kwargs["title"] == "VoxPilot"
         assert win.kwargs["js_api"] is None
         assert "Initializing VoxPilot" in win.kwargs["html"]

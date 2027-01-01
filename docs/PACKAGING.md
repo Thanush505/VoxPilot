@@ -6,15 +6,15 @@ This document describes how VoxPilot is packaged from source into a standalone, 
 
 ## 1. Version Authority
 
-All packaging artifacts derive their canonical version from `VERSION` in the repository root (`0.5.5`):
+All packaging artifacts derive their canonical version from `VERSION` in the repository root (`0.5.6`):
 
 | File | Purpose | Version Reference |
 | --- | --- | --- |
-| `VERSION` | Canonical plain-text semantic version | `0.5.5` |
-| `backend/version.py` | Runtime semantic version parser and fallback | `DEFAULT_APP_VERSION = "0.5.5"` |
-| `frontend/package.json` | React/Vite package manifest | `"version": "0.5.5"` |
-| `assets/version_info.txt` | Windows PE `FileVersion` / `ProductVersion` metadata | `0.5.5.0` / `0.5.5` |
-| `installer/VoxPilot.iss` | Reads `..\VERSION` at compile time via `#define MyAppVersion` | `VoxPilotTeam.VoxPilot.DesktopAgent.0.5.5` |
+| `VERSION` | Canonical plain-text semantic version | `0.5.6` |
+| `backend/version.py` | Runtime semantic version parser and fallback | `DEFAULT_APP_VERSION = "0.5.6"` |
+| `frontend/package.json` | React/Vite package manifest | `"version": "0.5.6"` |
+| `assets/version_info.txt` | Windows PE `FileVersion` / `ProductVersion` metadata | `0.5.6.0` / `0.5.6` |
+| `installer/VoxPilot.iss` | Reads `..\VERSION` at compile time via `#define MyAppVersion` | `VoxPilotTeam.VoxPilot.DesktopAgent.0.5.6` |
 
 `VoxPilot.spec` enforces equality between `VERSION` and `backend.version.DEFAULT_APP_VERSION` at analysis time and aborts the build on mismatch.
 
@@ -57,7 +57,7 @@ cd C:\Users\Thanu\OneDrive\Desktop\VoxPilot
 Key `VoxPilot.spec` settings:
 - **Entrypoint:** `launcher.py` (`console=False`, `WindowsGUI` subsystem, embedded icon & PE version info).
 - **Dynamic Libraries & Data:** Collects `ctranslate2`, `onnxruntime`, `piper`, `openwakeword`, `faster_whisper`, Playwright driver, and **PyWebView / Edge WebView2 / Python.NET** (`webview`, `pythonnet`, `clr_loader`), including `Microsoft.Web.WebView2.Core.dll`, `WebView2Loader.dll`, `Python.Runtime.dll`, and `ClrLoader.dll`.
-- **Hidden Imports:** Includes `backend.desktop`, `backend.desktop.shell`, `backend.database.backup`, `backend.ai.providers.*` (Ollama, OpenAI, Anthropic, Gemini), `backend.updater.*`, `webview`, `pythonnet`, `clr_loader`, `httpx`, and `cryptography`.
+- **Hidden Imports:** Includes `backend.desktop`, `backend.desktop.shell`, `backend.desktop.floating_orb`, `backend.database.backup`, `backend.ai.providers.*` (Ollama, OpenAI, Anthropic, Gemini, OpenRouter, Custom OpenAI-Compatible), `backend.updater.*`, `webview`, `pythonnet`, `clr_loader`, `httpx`, and `cryptography`.
 - **Excludes:** Strips dev/test-only modules (`tests`, `pytest`, `_pytest`, `vitest`, `tkinter`, `matplotlib`).
 
 Output lands in `dist\VoxPilot\VoxPilot.exe` alongside `dist\VoxPilot\_internal\`.

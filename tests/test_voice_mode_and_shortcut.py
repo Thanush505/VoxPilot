@@ -49,6 +49,7 @@ from backend.voice.voice_service import (
     PHASE_ERROR,
     PHASE_IDLE,
     PHASE_LISTENING,
+    PHASE_STARTING,
     VoiceService,
     VoiceSettingsManager,
     list_available_piper_voices,
@@ -517,6 +518,10 @@ class TestVoiceServiceLifecycleAndPrivacy:
             # 1st press of global shortcut (e.g. while user is in another Windows app) -> activates Voice Mode
             service._on_global_hotkey_pressed("Ctrl+Shift+V")
             assert service.is_active is True
+            assert service.phase in (PHASE_STARTING, PHASE_LISTENING)
+            deadline = time.time() + 1.0
+            while service.phase != PHASE_LISTENING and time.time() < deadline:
+                time.sleep(0.02)
             assert service.phase == PHASE_LISTENING
 
             # 2nd press of global shortcut -> deactivates Voice Mode immediately

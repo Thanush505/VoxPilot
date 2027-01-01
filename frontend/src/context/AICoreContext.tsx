@@ -384,10 +384,16 @@ export const AICoreProvider: React.FC<{
       return { activeProviderLabel: 'Local AI (Ollama)', activeModelLabel: 'qwen3:4b' };
     }
     if (cfg.active_provider_id === 'byok') {
+      const customName = (
+        (cfg.config?.custom_providers as Record<string, { display_name?: string }> | undefined)
+          ?.openai_compatible?.display_name
+      );
       const vendorMap: Record<string, string> = {
         openai: 'OpenAI BYOK',
         anthropic: 'Anthropic Claude',
         google: 'Google Gemini',
+        openrouter: 'OpenRouter',
+        openai_compatible: customName || 'Custom OpenAI-Compatible',
       };
       return {
         activeProviderLabel: vendorMap[cfg.byok_vendor || 'openai'] || 'BYOK Provider',

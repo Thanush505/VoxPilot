@@ -706,7 +706,13 @@ export const AgentPage: React.FC<AgentPageProps> = ({
                       ? 'Anthropic Claude'
                       : activeProvider.profile_config.byok_vendor === 'google'
                         ? 'Google Gemini'
-                        : 'OpenAI'}{' '}
+                        : activeProvider.profile_config.byok_vendor === 'openrouter'
+                          ? 'OpenRouter'
+                          : activeProvider.profile_config.byok_vendor === 'openai_compatible'
+                            ? ((activeProvider.profile_config.config?.custom_providers as
+                                | Record<string, { display_name?: string }>
+                                | undefined)?.openai_compatible?.display_name || 'Custom API')
+                            : 'OpenAI'}{' '}
                     • {activeProvider.profile_config.byok_model || 'default'}) •{' '}
                     <span className="vp-inline-badge vp-inline-badge--accent">
                       External AI

@@ -1,9 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Mic, MicOff, Square, EyeOff, Sparkles, AlertTriangle, Volume2, BrainCircuit, Play } from 'lucide-react';
+import {
+  Mic,
+  MicOff,
+  Square,
+  EyeOff,
+  Sparkles,
+  AlertTriangle,
+  Volume2,
+  BrainCircuit,
+  Play,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
 import apiClient from '../../api/client';
 import type { VoiceStatusResponse } from '../../api/types';
 
-type OrbVisualState =
+export type OrbVisualState =
   | 'idle'
   | 'starting'
   | 'listening'
@@ -13,7 +25,7 @@ type OrbVisualState =
   | 'speaking'
   | 'error';
 
-function normalizeOrbState(phase?: string): OrbVisualState {
+export function normalizeOrbState(phase?: string): OrbVisualState {
   switch ((phase || '').toLowerCase()) {
     case 'starting':
       return 'starting';
@@ -35,15 +47,47 @@ function normalizeOrbState(phase?: string): OrbVisualState {
   }
 }
 
-const STATE_META: Record<OrbVisualState, { label: string; detail: string }> = {
-  idle: { label: 'Idle', detail: 'Voice assistant is inactive.' },
-  starting: { label: 'Starting', detail: 'Initializing microphone stream...' },
-  listening: { label: 'Listening', detail: 'Microphone active and capturing speech.' },
-  processing: { label: 'Processing', detail: 'Speech is being interpreted by AI.' },
-  planning: { label: 'Planning', detail: 'Agent is planning the next action.' },
-  executing: { label: 'Executing', detail: 'Executing approved desktop action.' },
-  speaking: { label: 'Speaking', detail: 'VoxPilot is responding through speech.' },
-  error: { label: 'Error', detail: 'Voice or microphone subsystem error.' },
+const STATE_META: Record<OrbVisualState, { label: string; detail: string; micHint: string }> = {
+  idle: {
+    label: 'Idle',
+    detail: 'Voice assistant is inactive.',
+    micHint: 'Mic Inactive',
+  },
+  starting: {
+    label: 'Starting',
+    detail: 'Initializing microphone stream...',
+    micHint: 'Mic Initializing',
+  },
+  listening: {
+    label: 'Listening',
+    detail: 'Microphone is active and capturing speech.',
+    micHint: 'Mic Active',
+  },
+  processing: {
+    label: 'Processing',
+    detail: 'Speech is being interpreted by the AI.',
+    micHint: 'Processing Audio',
+  },
+  planning: {
+    label: 'Planning',
+    detail: 'Agent is planning the next desktop action.',
+    micHint: 'Mic Standby',
+  },
+  executing: {
+    label: 'Executing',
+    detail: 'Running approved desktop action.',
+    micHint: 'Mic Standby',
+  },
+  speaking: {
+    label: 'Speaking',
+    detail: 'VoxPilot is responding through speech.',
+    micHint: 'Audio Output',
+  },
+  error: {
+    label: 'Error',
+    detail: 'Microphone or voice subsystem error.',
+    micHint: 'Mic Error',
+  },
 };
 
 export const FloatingVoiceOrb: React.FC = () => {
@@ -98,20 +142,30 @@ export const FloatingVoiceOrb: React.FC = () => {
   const rms = Math.min(1, Math.max(0, Number(status?.audio_telemetry?.rms_level ?? 0)));
   const animationsEnabled = status?.settings?.floating_orb_animations !== false;
   const activeCorner = status?.settings?.floating_orb_corner || 'bottom_right';
+  const shortcut = status?.settings?.shortcut || 'Ctrl+Shift+V';
   const meta = STATE_META[visualState];
 
   const orbScale = useMemo(() => {
     if (!animationsEnabled || visualState !== 'listening') return 1;
-    return 1 + Math.min(0.16, rms * 0.45);
+    return 1 + Math.min(0.08, rms * 0.22);
   }, [animationsEnabled, rms, visualState]);
 
   const togglePanel = async () => {
     const next = !panelOpen;
-    setPanelOpen(next);
-    try {
-      await apiClient.setFloatingOrbPanel(next);
-    } catch {
-      // Ignore outside desktop shell
+    if (next) {
+      try {
+        await apiClient.setFloatingOrbPanel(true);
+      } catch {
+        // Ignore outside desktop shell
+      }
+      setPanelOpen(true);
+    } else {
+      setPanelOpen(false);
+      try {
+        await apiClient.setFloatingOrbPanel(false);
+      } catch {
+        // Ignore outside desktop shell
+      }
     }
   };
 
@@ -123,7 +177,7 @@ export const FloatingVoiceOrb: React.FC = () => {
         setStatus(res.data);
       }
       setPanelOpen(false);
-      await apiClient.setFloatingOrbPanel(false).catch(() => {});
+      await apiClient.setFloatingOrbPanel(false).catch(() => { });
     } finally {
       setBusy(false);
     }
@@ -133,7 +187,7 @@ export const FloatingVoiceOrb: React.FC = () => {
     setBusy(true);
     try {
       setPanelOpen(false);
-      await apiClient.setFloatingOrbPanel(false).catch(() => {});
+      await apiClient.setFloatingOrbPanel(false).catch(() => { });
       await apiClient.hideFloatingOrb();
     } finally {
       setBusy(false);
@@ -149,102 +203,136 @@ export const FloatingVoiceOrb: React.FC = () => {
   const renderIcon = () => {
     switch (visualState) {
       case 'listening':
-        return <Mic size={20} />;
+        return <Mic size={16} />;
       case 'speaking':
-        return <Volume2 size={20} />;
+        return <Volume2 size={16} />;
       case 'processing':
       case 'planning':
-        return <BrainCircuit size={20} />;
+        return <BrainCircuit size={16} />;
       case 'executing':
-        return <Play size={18} />;
+        return <Play size={15} />;
       case 'error':
-        return <AlertTriangle size={20} />;
+        return <AlertTriangle size={16} />;
       default:
-        return <Sparkles size={20} />;
+        return <Sparkles size={16} />;
     }
   };
 
   return (
     <div
-      className={`vp-floating-orb-shell ${animationsEnabled ? '' : 'vp-floating-orb-shell--static'}`}
+      className={`vp-floating-orb-shell ${panelOpen ? 'is-expanded' : 'is-compact'} ${animationsEnabled ? '' : 'vp-floating-orb-shell--static'
+        }`}
       data-orb-state={visualState}
       data-testid="floating-voice-orb"
     >
-      <button
-        type="button"
-        className={`vp-floating-orb-btn vp-floating-orb-btn--${visualState}`}
-        style={{ transform: `scale(${orbScale.toFixed(3)})` }}
-        onClick={togglePanel}
-        title={`VoxPilot Voice: ${meta.label} (click for status)`}
-        aria-label={`VoxPilot Voice Orb — ${meta.label}`}
-        data-testid="floating-voice-orb-button"
-      >
-        <span className="vp-floating-orb-ring" aria-hidden="true" />
-        <span className="vp-floating-orb-core" aria-hidden="true">
-          {renderIcon()}
-        </span>
-      </button>
+      <div className={`vp-floating-orb-surface vp-floating-orb-surface--${visualState}`}>
+        <button
+          type="button"
+          className="vp-floating-orb-trigger"
+          onClick={togglePanel}
+          title={`VoxPilot Voice: ${meta.label} (${shortcut})`}
+          aria-label={`VoxPilot Voice Orb — ${meta.label}`}
+          aria-expanded={panelOpen}
+          data-testid="floating-voice-orb-button"
+        >
+          <span
+            className={`vp-floating-orb-avatar vp-floating-orb-btn--${visualState}`}
+            style={{ transform: `scale(${orbScale.toFixed(3)})` }}
+            aria-hidden="true"
+          >
+            <span className="vp-floating-orb-ring" />
+            <span className="vp-floating-orb-core">{renderIcon()}</span>
+          </span>
 
-      {panelOpen && (
-        <div className="vp-floating-orb-panel" data-testid="floating-voice-orb-panel">
-          <div className="vp-floating-orb-panel-header">
-            <span className={`vp-floating-orb-badge vp-floating-orb-badge--${visualState}`}>
-              {meta.label}
+          <span className="vp-floating-orb-readout">
+            <span className="vp-floating-orb-state-label">{meta.label}</span>
+            <span className={`vp-floating-orb-mic-inline ${micActive ? 'is-live' : ''}`}>
+              <span className="vp-floating-orb-mic-dot" aria-hidden="true" />
+              {micActive ? <Mic size={11} aria-hidden="true" /> : <MicOff size={11} aria-hidden="true" />}
+              <span className="vp-floating-orb-mic-text">{meta.micHint}</span>
             </span>
-            <span className={`vp-floating-orb-mic ${micActive ? 'is-live' : ''}`}>
-              {micActive ? <Mic size={12} /> : <MicOff size={12} />}
-              <span>{micActive ? 'Mic Active' : 'Mic Inactive'}</span>
-            </span>
-          </div>
+          </span>
 
-          <p className="vp-floating-orb-panel-detail">
-            {visualState === 'error' && status?.last_error ? status.last_error : meta.detail}
-          </p>
+          <span className="vp-floating-orb-chevron" aria-hidden="true">
+            {panelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          </span>
+        </button>
 
-          <div className="vp-floating-orb-corners" aria-label="Orb screen corner">
-            {([
-              ['top_left', 'TL'],
-              ['top_right', 'TR'],
-              ['bottom_left', 'BL'],
-              ['bottom_right', 'BR'],
-            ] as const).map(([key, short]) => (
-              <button
-                key={key}
-                type="button"
-                className={`vp-floating-orb-corner-btn ${activeCorner === key ? 'is-selected' : ''}`}
-                onClick={() => handleCornerChange(key)}
-              >
-                {short}
-              </button>
-            ))}
-          </div>
+        {panelOpen && (
+          <div className="vp-floating-orb-panel" data-testid="floating-voice-orb-panel">
+            <div className="vp-floating-orb-panel-header">
+              <span className={`vp-floating-orb-badge vp-floating-orb-badge--${visualState}`}>
+                {meta.label}
+              </span>
+              <span className={`vp-floating-orb-mic ${micActive ? 'is-live' : ''}`}>
+                {micActive ? <Mic size={12} /> : <MicOff size={12} />}
+                <span>{micActive ? 'Mic Active' : 'Mic Inactive'}</span>
+              </span>
+            </div>
 
-          <div className="vp-floating-orb-panel-actions">
-            {isActive && (
-              <button
-                type="button"
-                className="vp-floating-orb-action-stop"
-                onClick={handleStopVoice}
-                disabled={busy}
-                data-testid="floating-orb-stop-voice"
-              >
-                <Square size={12} />
-                <span>Stop Voice</span>
-              </button>
+            <p className="vp-floating-orb-panel-detail">
+              {visualState === 'error' && status?.last_error ? status.last_error : meta.detail}
+            </p>
+
+            {visualState === 'listening' && (
+              <div className="vp-floating-orb-meter" aria-hidden="true">
+                <div
+                  className="vp-floating-orb-meter-fill"
+                  style={{ width: `${Math.max(8, Math.round(rms * 100))}%` }}
+                />
+              </div>
             )}
-            <button
-              type="button"
-              className="vp-floating-orb-action-hide"
-              onClick={handleHideOrb}
-              disabled={busy}
-              data-testid="floating-orb-hide"
-            >
-              <EyeOff size={12} />
-              <span>Hide Orb</span>
-            </button>
+
+            <div className="vp-floating-orb-meta-row">
+              <span>Shortcut</span>
+              <code>{shortcut}</code>
+            </div>
+
+            <div className="vp-floating-orb-corners" aria-label="Orb screen corner">
+              {([
+                ['top_left', 'TL'],
+                ['top_right', 'TR'],
+                ['bottom_left', 'BL'],
+                ['bottom_right', 'BR'],
+              ] as const).map(([key, short]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`vp-floating-orb-corner-btn ${activeCorner === key ? 'is-selected' : ''}`}
+                  onClick={() => handleCornerChange(key)}
+                >
+                  {short}
+                </button>
+              ))}
+            </div>
+
+            <div className="vp-floating-orb-panel-actions">
+              {isActive && (
+                <button
+                  type="button"
+                  className="vp-floating-orb-action-stop"
+                  onClick={handleStopVoice}
+                  disabled={busy}
+                  data-testid="floating-orb-stop-voice"
+                >
+                  <Square size={12} />
+                  <span>Stop Voice</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="vp-floating-orb-action-hide"
+                onClick={handleHideOrb}
+                disabled={busy}
+                data-testid="floating-orb-hide"
+              >
+                <EyeOff size={12} />
+                <span>Hide Orb</span>
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 };

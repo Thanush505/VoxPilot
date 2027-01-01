@@ -1,5 +1,5 @@
 """
-VoxPilot - Three-Mode AI Provider Foundation & BYOK API Endpoints (Phases 8A–8B)
+VoxPilot - Three-Mode AI Provider Foundation & Advanced BYOK API Endpoints (Phases 8A–8E)
 """
 
 from __future__ import annotations
@@ -38,17 +38,49 @@ class ProviderSelectRequest(BaseModel):
 
 class BYOKConfigureRequest(BaseModel):
     api_key: str = Field(..., min_length=1, max_length=512)
-    model: Optional[str] = Field(default=None, max_length=128)
+    model: Optional[str] = Field(default=None, max_length=256)
     validate_connection: bool = True
 
 
 class BYOKValidateRequest(BaseModel):
     api_key: Optional[str] = Field(default=None, max_length=512)
-    model: Optional[str] = Field(default=None, max_length=128)
+    model: Optional[str] = Field(default=None, max_length=256)
 
 
 class BYOKModelRequest(BaseModel):
-    model: str = Field(..., min_length=1, max_length=128)
+    model: str = Field(..., min_length=1, max_length=256)
+
+
+class BYOKFavoriteModelRequest(BaseModel):
+    model: str = Field(..., min_length=1, max_length=256)
+    favorite: bool = True
+
+
+class BYOKKeyCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=64)
+    api_key: str = Field(..., min_length=1, max_length=512)
+    set_default: bool = False
+    validate_connection: bool = True
+    model: Optional[str] = Field(default=None, max_length=256)
+
+
+class BYOKKeyUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=64)
+    api_key: Optional[str] = Field(default=None, max_length=512)
+    enabled: Optional[bool] = None
+    set_default: Optional[bool] = None
+    validate_connection: bool = False
+    model: Optional[str] = Field(default=None, max_length=256)
+
+
+class CustomProviderSettingsRequest(BaseModel):
+    display_name: Optional[str] = Field(default=None, max_length=64)
+    base_url: Optional[str] = Field(default=None, max_length=512)
+    allow_private_network: Optional[bool] = None
+    custom_headers: Optional[Dict[str, str]] = None
+    clear_custom_headers: bool = False
+    supports_structured_output: Optional[bool] = None
+    model: Optional[str] = Field(default=None, max_length=256)
 
 
 def _provider_error_response(exc: Exception) -> JSONResponse:
@@ -119,6 +151,23 @@ def _register_routes(r: APIRouter) -> None:
         except Exception as exc:
             return _provider_error_response(exc)
 
+    @r.post("/byok/openai_compatible/settings")
+    async def update_custom_provider_settings(request: Request, req: CustomProviderSettingsRequest):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return reg.configure_custom_openai_provider(
+                display_name=req.display_name,
+                base_url=req.base_url,
+                allow_private_network=req.allow_private_network,
+                custom_headers=req.custom_headers,
+                clear_custom_headers=req.clear_custom_headers,
+                supports_structured_output=req.supports_structured_output,
+                model=req.model,
+            )
+        except Exception as exc:
+            return _provider_error_response(exc)
+
     @r.post("/byok/{vendor}/configure")
     async def configure_byok_vendor(request: Request, vendor: str, req: BYOKConfigureRequest):
         _verify_trusted_request(request)
@@ -164,6 +213,103 @@ def _register_routes(r: APIRouter) -> None:
         reg = get_shared_provider_registry()
         try:
             return reg.set_byok_vendor_model(vendor, model=req.model)
+        except Exception as exc:
+            return _provider_error_response(exc)
+
+    @r.post("/byok/{vendor}/favorites")
+    async def set_byok_favorite_model(request: Request, vendor: str, req: BYOKFavoriteModelRequest):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return reg.set_byok_favorite_model(vendor, model=req.model, favorite=req.favorite)
+        except Exception as exc:
+            return _provider_error_response(exc)
+
+    @r.get("/byok/{vendor}/keys")
+    async def list_byok_keys(request: Request, vendor: str):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return {"vendor": vendor, "keys": reg.list_byok_keys(vendor)}
+        except Exception as exc:
+            return _provider_error_response(exc)
+
+    @r.post("/byok/{vendor}/keys")
+    async def add_byok_key(request: Request, vendor: str, req: BYOKKeyCreateRequest):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return reg.add_byok_key(
+                vendor,
+                name=req.name,
+                api_key=req.api_key,
+                set_default=req.set_default,
+                validate=req.validate_connection,
+                model=req.model,
+            )
+        except Exception as exc:
+            return _provider_error_response(exc)
+
+    @r.patch("/byok/{vendor}/keys/{key_id}")
+    async def update_byok_key(request: Request, vendor: str, key_id: str, req: BYOKKeyUpdateRequest):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return reg.update_byok_key(
+                vendor,
+                key_id,
+                name=req.name,
+                api_key=req.api_key,
+                enabled=req.enabled,
+                set_default=req.set_default,
+                validate=req.validate_connection,
+                model=req.model,
+            )
+        except Exception as exc:
+            return _provider_error_response(exc)
+
+    @r.post("/byok/{vendor}/keys/{key_id}/select")
+    async def select_byok_key(request: Request, vendor: str, key_id: str):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return reg.select_byok_key(vendor, key_id)
+        except Exception as exc:
+            return _provider_error_response(exc)
+
+    @r.post("/byok/{vendor}/keys/{key_id}/default")
+    async def set_default_byok_key(request: Request, vendor: str, key_id: str):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return reg.set_default_byok_key(vendor, key_id)
+        except Exception as exc:
+            return _provider_error_response(exc)
+
+    @r.post("/byok/{vendor}/keys/{key_id}/validate")
+    async def validate_byok_key(
+        request: Request,
+        vendor: str,
+        key_id: str,
+        req: Optional[BYOKValidateRequest] = None,
+    ):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return reg.validate_byok_key(
+                vendor,
+                key_id,
+                model=req.model if req is not None else None,
+            )
+        except Exception as exc:
+            return _provider_error_response(exc)
+
+    @r.delete("/byok/{vendor}/keys/{key_id}")
+    async def delete_byok_key(request: Request, vendor: str, key_id: str):
+        _verify_trusted_request(request)
+        reg = get_shared_provider_registry()
+        try:
+            return reg.delete_byok_key(vendor, key_id)
         except Exception as exc:
             return _provider_error_response(exc)
 

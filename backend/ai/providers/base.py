@@ -82,6 +82,9 @@ class ProviderModelInfo:
     context_length: Optional[int] = None
     supports_tools: bool = False
     supports_vision: bool = False
+    description: Optional[str] = None
+    supports_structured_output: bool = False
+    pricing: Optional[Dict[str, str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -90,6 +93,9 @@ class ProviderModelInfo:
             "context_length": self.context_length,
             "supports_tools": self.supports_tools,
             "supports_vision": self.supports_vision,
+            "description": self.description,
+            "supports_structured_output": self.supports_structured_output,
+            "pricing": self.pricing,
         }
 
 
@@ -175,7 +181,13 @@ def assert_no_plaintext_secrets(config: Optional[Dict[str, Any]]) -> None:
         if isinstance(v, dict):
             assert_no_plaintext_secrets(v)
         elif isinstance(v, str) and (
-            v.startswith("sk-") or v.startswith("AIza") or v.startswith("ghp_")
+            v.startswith("sk-")
+            or v.startswith("sk-or-")
+            or v.startswith("sk-ant-")
+            or v.startswith("AIza")
+            or v.startswith("ghp_")
+            or v.startswith("Bearer ")
+            or v.lower().startswith("bearer ")
         ):
             raise ProviderConfigurationError(
                 "Raw secret-like values are not allowed in provider configuration."

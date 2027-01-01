@@ -105,3 +105,36 @@ In Phase 8B+, these callers can route text generation through `get_shared_provid
 ### 4. Known Limitations
 - Streaming, native tool calling, and external vision remain disabled (`False`) across all BYOK adapters.
 - Anthropic `structured_output=False` means workflows requiring `json_mode=True` (such as LLM fallback intent/planning or JSON email drafting) raise `ProviderConfigurationError` rather than silently downgrading.
+
+## Phase 8E: Advanced AI Provider Manager, OpenRouter & Multi-Key Management
+
+### 1. Supported Providers (6 Selectable Options)
+1. **Local Ollama** (`local`) — Default offline runtime (`qwen3:4b`).
+2. **OpenAI** (`byok` / `openai`) — `https://api.openai.com/v1`
+3. **Anthropic Claude** (`byok` / `anthropic`) — `https://api.anthropic.com/v1`
+4. **Google Gemini** (`byok` / `google`) — `https://generativelanguage.googleapis.com/v1beta`
+5. **OpenRouter** (`byok` / `openrouter`) — Official endpoint `https://openrouter.ai/api/v1`
+6. **Custom OpenAI-Compatible** (`byok` / `openai_compatible`) — User-defined endpoint with strict URL & header validation.
+
+### 2. OpenRouter Integration (`backend/ai/providers/openrouter_adapter.py`)
+- **Authentication:** Validates keys against `GET https://openrouter.ai/api/v1/auth/key` using `Authorization: Bearer <key>`, `HTTP-Referer`, and `X-Title`.
+- **Model Catalogue & Manual IDs:** Populates models dynamically from `GET https://openrouter.ai/api/v1/models` (cached for 5 minutes with manual refresh) including context length, description, pricing, and capability hints. Offline starter suggestions are used only if the catalogue is unreachable. Any custom or unlisted model ID (e.g., `openai/gpt-4.1`, `anthropic/claude-3.7-sonnet`, or newly released slugs) can be entered manually.
+- **Favourites & Recents:** Per-vendor `favorite_models` and `recent_models` (up to 8) are persisted in non-secret `config_json`.
+- **Error Handling:** Normalizes `401`/`403` (auth), `402` (insufficient credits), `429` (rate limit), `400`/`404` (invalid model ID vs unsupported capability), `5xx`, timeouts, network errors, and Emergency Stop cancellations with secret redaction and zero silent fallback.
+
+### 3. Multiple API Keys Per Provider
+- Every built-in vendor, OpenRouter, and the custom OpenAI-compatible provider supports multiple independently named API keys (e.g., *Personal Key*, *Development Key*, *Backup Key*).
+- **Encrypted Storage:** Each key is stored in a dedicated Windows DPAPI file at `<user_data_dir>/credentials/byok_<profile>_<vendor>_<key_id>.dpapi.json` referenced internally by `byok:<profile>:<vendor>:<key_id>`. Legacy 3-part blobs (`byok:<profile>:<vendor>`) remain 100% compatible and auto-migrate as `"Primary Key"`.
+- **Operations:** Add, rename, replace secret, set default, switch active key, validate individual key (persisting `validation_status`, `last_validated_at`, sanitized `last_error`), disable/re-enable, and delete with explicit confirmation.
+- **Safety:** Disabling the active key blocks requests instead of silently falling back to another key or Local Ollama. Deleting the active/default key promotes the next enabled key; deleting the final key reverts to Local Ollama.
+
+### 4. Custom OpenAI-Compatible Provider (`backend/ai/providers/custom_openai_adapter.py`)
+- Stored separately in `config_json["custom_providers"]["openai_compatible"]` (`display_name`, `base_url`, `allow_private_network`, `header_names`, `supports_structured_output`).
+- **URL Security (`validate_custom_provider_url`):** Requires `https://` and blocks `localhost`, `.local`, `.internal`, loopback, RFC1918 private, link-local, multicast, and reserved IPs by default. Enabling the explicit private-network opt-in allows trusted local/LAN HTTP(S) endpoints while **continuing to block** link-local/cloud metadata ranges (`169.254.0.0/16`, `fe80::/10`).
+- **Encrypted Custom Headers:** Optional custom HTTP headers are validated (`validate_custom_headers`) and stored encrypted via Windows DPAPI (`store_secret_map`); only header names are returned to the frontend.
+
+### 5. Security & Privacy Guarantees
+- `ProfileProviderConfigRecord.to_dict()` strips internal `credential_ref` and `headers_credential_ref` fields from all public API responses.
+- Cross-profile **and** cross-vendor credential lookups are explicitly denied.
+- Saving a key or editing settings never auto-activates an external provider; prompts and context are transmitted externally only after explicit activation.
+- Voice STT (Faster-Whisper) and TTS (Piper) remain strictly local.

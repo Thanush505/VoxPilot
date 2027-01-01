@@ -952,6 +952,10 @@ class DesktopShellController:
                 win.evaluate_js(script)
         except Exception:
             pass
+        try:
+            self._orb_controller.refresh_window_style()
+        except Exception:
+            pass
 
     def _on_window_closed(self, *args: Any, **kwargs: Any) -> None:
         self._closing_event.set()
@@ -1144,7 +1148,7 @@ class DesktopShellController:
             orb_settings = {}
         orb_win = self._orb_controller.create_orb_window(
             webview,
-            "<!doctype html><html><body style='margin:0;background:transparent;overflow:hidden;'></body></html>",
+            "<!doctype html><html><body style='margin:0;background:#0d1321;overflow:hidden;'></body></html>",
             settings=orb_settings,
         )
         orb_events = getattr(orb_win, "events", None)

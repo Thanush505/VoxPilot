@@ -1013,15 +1013,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
             </div>
 
-            {/* Global Floating Voice Orb Settings */}
+            {/* Global Floating Voice Orb & Always-on Display Settings */}
             <div className="dashboard-card" data-testid="floating-orb-settings-card">
               <div className="dashboard-card-header">
                 <div className="dashboard-card-title-group">
                   <Sparkles size={18} />
                   <div>
-                    <h2 className="dashboard-card-title">Global Floating Voice Orb</h2>
+                    <h2 className="dashboard-card-title">Always-on Display &amp; Floating Voice Orb</h2>
                     <p className="dashboard-card-description">
-                      Always-on-top compact indicator shown across Windows apps when global voice mode is active.
+                      Compact, always-on-top status pill visible across Windows apps without stealing focus.
                     </p>
                   </div>
                 </div>
@@ -1040,14 +1040,59 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 )}
               </div>
 
+              {/* Clear live status summary: Always-on Display state + Voice listening/inactive state */}
+              <div className="vp-aod-status-strip" data-testid="aod-status-summary">
+                <span
+                  className={`vp-aod-pill ${(settings?.floating_orb_enabled ?? true) && (settings?.floating_orb_show_when_idle ?? false)
+                      ? 'is-enabled'
+                      : 'is-disabled'
+                    }`}
+                  data-testid="aod-enabled-badge"
+                >
+                  <span className="vp-aod-dot" />
+                  <span>
+                    Always-on Display:{' '}
+                    {(settings?.floating_orb_enabled ?? true) && (settings?.floating_orb_show_when_idle ?? false)
+                      ? 'Enabled'
+                      : 'Disabled'}
+                  </span>
+                </span>
+
+                <span
+                  className={`vp-aod-pill ${voiceStatus?.is_recording || voiceStatus?.phase === 'listening'
+                      ? 'is-listening'
+                      : voiceStatus?.is_active
+                        ? 'is-active'
+                        : 'is-inactive'
+                    }`}
+                  data-testid="aod-voice-state-badge"
+                >
+                  <span className="vp-aod-dot" />
+                  <span>
+                    {voiceStatus?.is_recording || voiceStatus?.phase === 'listening'
+                      ? 'Voice: Listening'
+                      : voiceStatus?.is_active
+                        ? `Voice: ${voiceStatus.phase}`
+                        : 'Voice: Inactive'}
+                  </span>
+                </span>
+
+                {settings?.floating_orb_visible === false && (
+                  <span className="vp-aod-pill is-warning" data-testid="aod-hidden-badge">
+                    <span className="vp-aod-dot" />
+                    <span>Orb Hidden (Voice Unaffected)</span>
+                  </span>
+                )}
+              </div>
+
               <div className="settings-row">
                 <div className="settings-row-info">
                   <div className="settings-row-title">Enable Global Floating Orb</div>
                   <div className="settings-row-subtitle">
-                    Show a compact non-focus-stealing orb when Voice Mode is triggered via global shortcut.
+                    Display the compact floating orb when global Voice Mode ({settings?.shortcut || 'Ctrl+Shift+V'}) activates.
                   </div>
                 </div>
-                <label className="toggle-switch">
+                <label className="vp-toggle-switch">
                   <input
                     type="checkbox"
                     checked={settings?.floating_orb_enabled ?? true}
@@ -1060,33 +1105,46 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     disabled={!isBackendConnected || isSaving}
                     data-testid="toggle-floating-orb-enabled"
                   />
-                  <span>{settings?.floating_orb_enabled ?? true ? 'Enabled' : 'Disabled'}</span>
+                  <span className="vp-toggle-track" aria-hidden="true">
+                    <span className="vp-toggle-thumb" />
+                  </span>
+                  <span className="vp-toggle-text">
+                    {settings?.floating_orb_enabled ?? true ? 'Enabled' : 'Disabled'}
+                  </span>
                 </label>
               </div>
 
               <div className="settings-row">
                 <div className="settings-row-info">
-                  <div className="settings-row-title">Show When Idle</div>
+                  <div className="settings-row-title">Always-on Display (Show When Idle)</div>
                   <div className="settings-row-subtitle">
-                    Keep the floating orb visible on screen even when Voice Mode is inactive.
+                    Keep the compact floating orb visible on your desktop even while Voice Mode is inactive.
                   </div>
                 </div>
-                <label className="toggle-switch">
+                <label className="vp-toggle-switch">
                   <input
                     type="checkbox"
                     checked={settings?.floating_orb_show_when_idle ?? false}
                     onChange={(e) =>
                       handleUpdateOrbSetting(
-                        { floating_orb_show_when_idle: e.target.checked },
+                        {
+                          floating_orb_show_when_idle: e.target.checked,
+                          ...(e.target.checked ? { floating_orb_enabled: true, floating_orb_visible: true } : {}),
+                        },
                         e.target.checked
-                          ? 'Floating orb will remain visible when idle.'
-                          : 'Floating orb will appear only while voice mode is active.'
+                          ? 'Always-on Display enabled: floating orb will stay visible when idle.'
+                          : 'Always-on Display disabled: floating orb will appear only while voice mode is active.'
                       )
                     }
                     disabled={!isBackendConnected || isSaving}
                     data-testid="toggle-floating-orb-idle"
                   />
-                  <span>{settings?.floating_orb_show_when_idle ? 'Always Visible' : 'Active Only'}</span>
+                  <span className="vp-toggle-track" aria-hidden="true">
+                    <span className="vp-toggle-thumb" />
+                  </span>
+                  <span className="vp-toggle-text">
+                    {settings?.floating_orb_show_when_idle ? 'Always-on' : 'Active Only'}
+                  </span>
                 </label>
               </div>
 
@@ -1094,10 +1152,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="settings-row-info">
                   <div className="settings-row-title">Orb Animations</div>
                   <div className="settings-row-subtitle">
-                    Enable smooth glow, pulse, and audio-reactive animations (also respects OS reduced motion).
+                    Smooth glow, pulse, and audio-reactive feedback (automatically respects OS reduced motion).
                   </div>
                 </div>
-                <label className="toggle-switch">
+                <label className="vp-toggle-switch">
                   <input
                     type="checkbox"
                     checked={settings?.floating_orb_animations ?? true}
@@ -1110,7 +1168,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     disabled={!isBackendConnected || isSaving}
                     data-testid="toggle-floating-orb-animations"
                   />
-                  <span>{settings?.floating_orb_animations ?? true ? 'Animated' : 'Reduced'}</span>
+                  <span className="vp-toggle-track" aria-hidden="true">
+                    <span className="vp-toggle-thumb" />
+                  </span>
+                  <span className="vp-toggle-text">
+                    {settings?.floating_orb_animations ?? true ? 'Animated' : 'Reduced'}
+                  </span>
                 </label>
               </div>
 
@@ -1118,7 +1181,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="settings-row-info">
                   <div className="settings-row-title">Screen Corner Position</div>
                   <div className="settings-row-subtitle">
-                    Choose which corner of your primary monitor hosts the floating orb.
+                    Choose which screen corner anchors the floating orb (supports multi-monitor displays).
                   </div>
                 </div>
                 <select

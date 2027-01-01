@@ -343,9 +343,8 @@ export const SystemOverview: React.FC<SystemOverviewProps> = ({
 
       {/* Ollama Runtime & Model Lifecycle Section */}
       <div
-        className={`ollama-runtime-panel ${
-          ollamaReachable ? 'ollama-runtime-panel--healthy' : 'ollama-runtime-panel--unreachable'
-        }`}
+        className={`ollama-runtime-panel ${ollamaReachable ? 'ollama-runtime-panel--healthy' : 'ollama-runtime-panel--unreachable'
+          }`}
       >
         <div className="ollama-runtime-header">
           <div className="ollama-runtime-title-group">

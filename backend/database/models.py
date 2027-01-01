@@ -672,6 +672,18 @@ class ProfileProviderConfigRecord(SQLModel, table=True):
             extra_cfg = parsed_cfg if isinstance(parsed_cfg, dict) else {}
         except Exception:
             extra_cfg = {}
+
+        def _strip_refs(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {
+                    k: _strip_refs(v)
+                    for k, v in value.items()
+                    if k not in ("credential_ref", "headers_credential_ref")
+                }
+            if isinstance(value, list):
+                return [_strip_refs(item) for item in value]
+            return value
+
         return {
             "profile_id": self.profile_id,
             "active_provider_id": self.active_provider_id or "local",
@@ -680,6 +692,6 @@ class ProfileProviderConfigRecord(SQLModel, table=True):
             "byok_model": self.byok_model,
             "has_byok_credential": bool(self.byok_credential_ref),
             "cloud_tier": self.cloud_tier,
-            "config": extra_cfg,
+            "config": _strip_refs(extra_cfg),
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }

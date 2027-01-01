@@ -345,13 +345,12 @@ export const ApplicationsPage: React.FC<ApplicationsPageProps> = ({
           {/* Status or Error Banner */}
           {statusBanner && (
             <div
-              className={`alert-banner ${
-                statusBanner.type === 'success'
+              className={`alert-banner ${statusBanner.type === 'success'
                   ? 'alert-success'
                   : statusBanner.type === 'warning'
-                  ? 'alert-warning'
-                  : 'alert-danger'
-              }`}
+                    ? 'alert-warning'
+                    : 'alert-danger'
+                }`}
               role="status"
               style={{
                 display: 'flex',

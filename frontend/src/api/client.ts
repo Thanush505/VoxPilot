@@ -68,10 +68,12 @@ import {
   AIProviderId,
   AIProviderHealth,
   AIProviderModelInfo,
+  BYOKApiKeyMetadata,
   BYOKVendorId,
   BYOKVendorStatus,
   BYOKConfigureResponse,
   BYOKValidateResponse,
+  CustomProviderConfig,
   ProfileProviderConfig,
   ProvidersListResponse,
   ActiveProviderResponse,
@@ -1774,6 +1776,194 @@ class ApiClient {
       `/api/providers/byok/${encodeURIComponent(vendor)}/credentials`,
       { method: 'DELETE' },
       10000
+    );
+  }
+
+  public async listBYOKKeys(
+    vendor: BYOKVendorId | string
+  ): Promise<ApiResponse<{ vendor: string; keys: BYOKApiKeyMetadata[] }>> {
+    return this.request<{ vendor: string; keys: BYOKApiKeyMetadata[] }>(
+      `/api/providers/byok/${encodeURIComponent(vendor)}/keys`,
+      {},
+      10000
+    );
+  }
+
+  public async addBYOKKey(
+    vendor: BYOKVendorId | string,
+    payload: {
+      name: string;
+      api_key: string;
+      set_default?: boolean;
+      validate_connection?: boolean;
+      model?: string;
+    }
+  ): Promise<
+    ApiResponse<{
+      profile_config: ProfileProviderConfig;
+      vendor: string;
+      key: BYOKApiKeyMetadata;
+      health: AIProviderHealth;
+      validated: boolean;
+    }>
+  > {
+    return this.request(
+      `/api/providers/byok/${encodeURIComponent(vendor)}/keys`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      25000
+    );
+  }
+
+  public async updateBYOKKey(
+    vendor: BYOKVendorId | string,
+    keyId: string,
+    payload: {
+      name?: string;
+      api_key?: string;
+      enabled?: boolean;
+      set_default?: boolean;
+      validate_connection?: boolean;
+      model?: string;
+    }
+  ): Promise<
+    ApiResponse<{
+      profile_config: ProfileProviderConfig;
+      vendor: string;
+      key: BYOKApiKeyMetadata;
+    }>
+  > {
+    return this.request(
+      `/api/providers/byok/${encodeURIComponent(vendor)}/keys/${encodeURIComponent(keyId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+      25000
+    );
+  }
+
+  public async selectBYOKKey(
+    vendor: BYOKVendorId | string,
+    keyId: string
+  ): Promise<
+    ApiResponse<{
+      profile_config: ProfileProviderConfig;
+      vendor: string;
+      key: BYOKApiKeyMetadata;
+    }>
+  > {
+    return this.request(
+      `/api/providers/byok/${encodeURIComponent(vendor)}/keys/${encodeURIComponent(keyId)}/select`,
+      { method: 'POST' },
+      10000
+    );
+  }
+
+  public async setDefaultBYOKKey(
+    vendor: BYOKVendorId | string,
+    keyId: string
+  ): Promise<
+    ApiResponse<{
+      profile_config: ProfileProviderConfig;
+      vendor: string;
+      key: BYOKApiKeyMetadata;
+    }>
+  > {
+    return this.request(
+      `/api/providers/byok/${encodeURIComponent(vendor)}/keys/${encodeURIComponent(keyId)}/default`,
+      { method: 'POST' },
+      10000
+    );
+  }
+
+  public async validateBYOKKey(
+    vendor: BYOKVendorId | string,
+    keyId: string,
+    payload?: { model?: string }
+  ): Promise<
+    ApiResponse<{
+      provider_id: string;
+      vendor: string;
+      valid: boolean;
+      key: BYOKApiKeyMetadata;
+      health: AIProviderHealth;
+    }>
+  > {
+    return this.request(
+      `/api/providers/byok/${encodeURIComponent(vendor)}/keys/${encodeURIComponent(keyId)}/validate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      },
+      25000
+    );
+  }
+
+  public async deleteBYOKKey(
+    vendor: BYOKVendorId | string,
+    keyId: string
+  ): Promise<
+    ApiResponse<{
+      profile_config: ProfileProviderConfig;
+      vendor: string;
+      key_id: string;
+      removed: boolean;
+      remaining_keys: number;
+    }>
+  > {
+    return this.request(
+      `/api/providers/byok/${encodeURIComponent(vendor)}/keys/${encodeURIComponent(keyId)}`,
+      { method: 'DELETE' },
+      10000
+    );
+  }
+
+  public async setBYOKFavoriteModel(
+    vendor: BYOKVendorId | string,
+    model: string,
+    favorite: boolean
+  ): Promise<
+    ApiResponse<{
+      vendor: string;
+      model: string;
+      favorite: boolean;
+      favorite_models: string[];
+    }>
+  > {
+    return this.request(
+      `/api/providers/byok/${encodeURIComponent(vendor)}/favorites`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ model, favorite }),
+      },
+      10000
+    );
+  }
+
+  public async updateCustomProviderSettings(payload: {
+    display_name?: string;
+    base_url?: string;
+    allow_private_network?: boolean;
+    custom_headers?: Record<string, string>;
+    clear_custom_headers?: boolean;
+    supports_structured_output?: boolean;
+    model?: string;
+  }): Promise<
+    ApiResponse<{
+      profile_config: ProfileProviderConfig;
+      custom_config: CustomProviderConfig;
+    }>
+  > {
+    return this.request(
+      '/api/providers/byok/openai_compatible/settings',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      15000
     );
   }
 

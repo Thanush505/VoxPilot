@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import FloatingVoiceOrb from '../components/voice/FloatingVoiceOrb';
+import FloatingVoiceOrb, { normalizeOrbState } from '../components/voice/FloatingVoiceOrb';
 import apiClient from '../api/client';
 
 describe('FloatingVoiceOrb & API Client Integration', () => {
@@ -9,11 +9,32 @@ describe('FloatingVoiceOrb & API Client Integration', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders FloatingVoiceOrb SSR markup cleanly with idle state and button testid', () => {
+  it('renders FloatingVoiceOrb compact pill markup cleanly with idle state and readable mic status', () => {
     const html = renderToStaticMarkup(React.createElement(FloatingVoiceOrb));
     expect(html).toContain('data-testid="floating-voice-orb"');
     expect(html).toContain('data-orb-state="idle"');
     expect(html).toContain('data-testid="floating-voice-orb-button"');
+    expect(html).toContain('vp-floating-orb-surface');
+    expect(html).toContain('vp-floating-orb-avatar');
+    expect(html).toContain('vp-floating-orb-readout');
+    expect(html).toContain('vp-floating-orb-mic-dot');
+    expect(html).toContain('vp-floating-orb-mic-text');
+    expect(html).toContain('vp-floating-orb-chevron');
+    expect(html).toContain('Idle');
+    expect(html).toContain('Mic Inactive');
+  });
+
+  it('normalizes voice phases accurately into orb visual states', () => {
+    expect(normalizeOrbState('idle')).toBe('idle');
+    expect(normalizeOrbState('starting')).toBe('starting');
+    expect(normalizeOrbState('listening')).toBe('listening');
+    expect(normalizeOrbState('processing')).toBe('processing');
+    expect(normalizeOrbState('planning')).toBe('planning');
+    expect(normalizeOrbState('executing')).toBe('executing');
+    expect(normalizeOrbState('speaking')).toBe('speaking');
+    expect(normalizeOrbState('error')).toBe('error');
+    expect(normalizeOrbState('unknown_phase')).toBe('idle');
+    expect(normalizeOrbState(undefined)).toBe('idle');
   });
 
   it('exposes orb show, hide, panel, and position API client methods', async () => {

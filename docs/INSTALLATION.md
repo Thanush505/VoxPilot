@@ -1,6 +1,6 @@
 # VoxPilot — Windows Installation & Data Lifecycle Guide
 
-VoxPilot (`v0.5.5`) is distributed for Windows 11 as a per-user Windows Installer (`VoxPilot-Setup.exe`) that runs cleanly without requiring Administrator elevation.
+VoxPilot (`v0.5.6`) is distributed for Windows 11 as a per-user Windows Installer (`VoxPilot-Setup.exe`) that runs cleanly without requiring Administrator elevation.
 
 ---
 
@@ -8,7 +8,7 @@ VoxPilot (`v0.5.5`) is distributed for Windows 11 as a per-user Windows Installe
 
 - **Operating System:** Windows 11 (64-bit)
 - **Web Runtime:** Microsoft Edge WebView2 Runtime (built into Windows 11)
-- **Local AI (Default Provider):** Ollama running locally on `http://127.0.0.1:11434` with model `qwen3:4b` (or an optional BYOK API key for OpenAI, Anthropic Claude, or Google Gemini configured in **Settings**)
+- **Local AI (Default Provider):** Ollama running locally on `http://127.0.0.1:11434` with model `qwen3:4b` (or an optional BYOK API key for OpenAI, Anthropic Claude, Google Gemini, OpenRouter, or a custom OpenAI-compatible provider configured in **Settings**)
 - **Optional Browser Automation:** Playwright Chromium browser (installable via Start Menu shortcut **Install Playwright Browser** or `VoxPilot.exe --install-browser`)
 
 ---
@@ -19,7 +19,7 @@ VoxPilot (`v0.5.5`) is distributed for Windows 11 as a per-user Windows Installe
   `%LOCALAPPDATA%\Programs\VoxPilot`
   Contains `VoxPilot.exe`, bundled Python/WebView2 runtime libraries (`_internal\`), `VERSION`, `README.txt`, `voxpilot.ico`, `install_browser.bat`, and `unins000.exe`.
 - **Canonical Windows AppUserModelID:**
-  `VoxPilotTeam.VoxPilot.DesktopAgent.0.5.5` (consistent across Start Menu shortcuts, taskbar grouping, and Windows toast notifications).
+  `VoxPilotTeam.VoxPilot.DesktopAgent.0.5.6` (consistent across Start Menu shortcuts, taskbar grouping, and Windows toast notifications).
 - **Start Menu Shortcuts:**
   - `VoxPilot` — Launches the console-free native Edge WebView2 desktop shell
   - `Install Playwright Browser` — Installs Playwright Chromium into `%LOCALAPPDATA%\ms-playwright`

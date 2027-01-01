@@ -13,10 +13,16 @@ from backend.automation.emergency_stop import get_shared_emergency_stop_manager
 from backend.desktop.floating_orb import (
     FloatingOrbController,
     MonitorWorkArea,
+    ORB_BACKGROUND_COLOR,
     ORB_COLLAPSED_SIZE,
     ORB_EXPANDED_SIZE,
+    _hex_to_colorref,
     apply_no_activate_topmost_style,
+    apply_orb_window_bounds,
+    apply_rounded_window_shape,
     compute_orb_position,
+    compute_orb_window_rect,
+    scale_logical_size,
     show_window_no_activate,
 )
 from backend.desktop.shell import DesktopShellController
@@ -90,9 +96,11 @@ class TestFloatingOrbWindowController:
         kwargs = mock_webview.create_window.call_args.kwargs
         assert kwargs["frameless"] is True
         assert kwargs["on_top"] is True
-        assert kwargs["transparent"] is True
+        assert kwargs["transparent"] is False
+        assert kwargs["shadow"] is True
         assert kwargs["focus"] is False
         assert kwargs["hidden"] is True
+        assert kwargs["background_color"] == ORB_BACKGROUND_COLOR
 
         # Attaching another window is rejected while active
         assert controller.attach_window(MagicMock()) is False
@@ -155,11 +163,130 @@ class TestFloatingOrbWindowController:
         orb = FloatingOrbController()
         win = MagicMock()
         orb.attach_window(win)
-        orb.sync_state("listening", True, {"floating_orb_enabled": True, "floating_orb_visible": True})
-        orb.set_panel_expanded(True, {"floating_orb_corner": "bottom_right"})
-        win.resize.assert_called_with(*ORB_EXPANDED_SIZE)
-        orb.set_panel_expanded(False, {"floating_orb_corner": "bottom_right"})
-        win.resize.assert_called_with(*ORB_COLLAPSED_SIZE)
+        with patch("backend.desktop.floating_orb.find_orb_window_hwnd", return_value=None):
+            orb.sync_state("listening", True, {"floating_orb_enabled": True, "floating_orb_visible": True})
+            orb.set_panel_expanded(True, {"floating_orb_corner": "bottom_right"})
+            win.resize.assert_called_with(*ORB_EXPANDED_SIZE)
+            orb.set_panel_expanded(False, {"floating_orb_corner": "bottom_right"})
+            win.resize.assert_called_with(*ORB_COLLAPSED_SIZE)
+
+    def test_panel_expand_uses_atomic_physical_bounds_when_hwnd_present(self):
+        orb = FloatingOrbController()
+        win = MagicMock()
+        orb.attach_window(win)
+        mon_150 = [MonitorWorkArea(index=0, left=0, top=0, right=2560, bottom=1392, is_primary=True, dpi=144)]
+        with (
+            patch("backend.desktop.floating_orb.find_orb_window_hwnd", return_value=77777),
+            patch("backend.desktop.floating_orb.get_display_monitors", return_value=mon_150),
+            patch("backend.desktop.floating_orb.apply_orb_window_bounds") as mock_bounds,
+            patch("backend.desktop.floating_orb.apply_rounded_window_shape") as mock_shape,
+        ):
+            orb.sync_state("listening", True, {"floating_orb_enabled": True, "floating_orb_visible": True})
+            exp_x, exp_y, exp_w, exp_h, _ = compute_orb_window_rect(
+                "bottom_right", ORB_COLLAPSED_SIZE[0], ORB_COLLAPSED_SIZE[1], monitors=mon_150
+            )
+            mock_bounds.assert_called_with(77777, exp_x, exp_y, exp_w, exp_h, show=False)
+            assert mock_shape.called
+
+            orb.set_panel_expanded(True, {"floating_orb_corner": "bottom_right"})
+            ex2, ey2, ew2, eh2, _ = compute_orb_window_rect(
+                "bottom_right", ORB_EXPANDED_SIZE[0], ORB_EXPANDED_SIZE[1], monitors=mon_150
+            )
+            assert (ew2, eh2) == scale_logical_size(ORB_EXPANDED_SIZE, 1.5)
+            mock_bounds.assert_called_with(77777, ex2, ey2, ew2, eh2, show=False)
+
+    def test_always_on_display_enabled_vs_disabled_in_idle_and_listening(self):
+        orb = FloatingOrbController()
+        win = MagicMock()
+        orb.attach_window(win)
+
+        # Always-on Display disabled + voice inactive -> orb hidden
+        orb.sync_state(
+            "idle",
+            False,
+            {"floating_orb_enabled": True, "floating_orb_visible": True, "floating_orb_show_when_idle": False},
+        )
+        assert orb.is_visible is False
+
+        # Always-on Display enabled + voice inactive -> orb visible
+        orb.sync_state(
+            "idle",
+            False,
+            {"floating_orb_enabled": True, "floating_orb_visible": True, "floating_orb_show_when_idle": True},
+        )
+        assert orb.is_visible is True
+
+        # Always-on Display disabled + voice listening -> orb visible
+        orb.sync_state(
+            "listening",
+            True,
+            {"floating_orb_enabled": True, "floating_orb_visible": True, "floating_orb_show_when_idle": False},
+        )
+        assert orb.is_visible is True
+
+    def test_win32_rounded_window_shape_applies_dwm_and_region(self):
+        fake_user32 = MagicMock()
+        fake_gdi32 = MagicMock()
+        fake_dwmapi = MagicMock()
+        with patch("ctypes.windll", create=True) as mock_windll:
+            mock_windll.user32 = fake_user32
+            mock_windll.gdi32 = fake_gdi32
+            mock_windll.dwmapi = fake_dwmapi
+            w, h = ORB_COLLAPSED_SIZE
+            assert apply_rounded_window_shape(12345, w, h, border_color_hex="#10B981") is True
+            # Legacy GDI region must be cleared (None) rather than replaced by CreateRoundRectRgn
+            assert not fake_gdi32.CreateRoundRectRgn.called
+            fake_user32.SetWindowRgn.assert_called_once_with(12345, None, True)
+            dwm_attrs = {call.args[1]: call.args[2]._obj.value for call in fake_dwmapi.DwmSetWindowAttribute.call_args_list}
+            assert dwm_attrs[2] == 2  # DWMWA_NCRENDERING_POLICY = DWMNCRP_ENABLED
+            assert dwm_attrs[20] == 1  # DWMWA_USE_IMMERSIVE_DARK_MODE = 1
+            assert dwm_attrs[33] == 2  # DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND
+            assert dwm_attrs[34] == _hex_to_colorref("#10B981")  # DWMWA_BORDER_COLOR
+            assert dwm_attrs[35] == _hex_to_colorref(ORB_BACKGROUND_COLOR)  # DWMWA_CAPTION_COLOR
+            assert dwm_attrs[38] == 1  # DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_NONE
+
+    def test_hex_to_colorref_and_atomic_bounds(self):
+        assert _hex_to_colorref("#0D1321") == 0x0021130D
+        assert _hex_to_colorref("#10B981") == 0x0081B910
+
+        fake_user32 = MagicMock()
+        fake_user32.GetWindowLongW.return_value = 0
+        fake_user32.SetWindowPos.return_value = True
+        with patch("ctypes.windll", create=True) as mock_windll:
+            mock_windll.user32 = fake_user32
+            assert apply_orb_window_bounds(4242, 100, 200, 342, 90, show=False) is True
+            call_args = fake_user32.SetWindowPos.call_args_list[-1].args
+            assert call_args[0] == 4242
+            assert getattr(call_args[1], "value", call_args[1]) in (-1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF)
+            assert call_args[2:6] == (100, 200, 342, 90)
+            assert call_args[6] & 0x0010  # SWP_NOACTIVATE
+            assert not (call_args[6] & 0x0040)  # no SWP_SHOWWINDOW
+
+            assert apply_orb_window_bounds(4242, 100, 200, 342, 90, show=True) is True
+            show_args = fake_user32.SetWindowPos.call_args_list[-1].args
+            assert show_args[6] & 0x0010  # SWP_NOACTIVATE
+            assert show_args[6] & 0x0040  # SWP_SHOWWINDOW
+
+    def test_compact_and_expanded_fit_across_resolutions_and_dpi(self):
+        assert ORB_COLLAPSED_SIZE == (228, 60)
+        assert ORB_EXPANDED_SIZE == (308, 296)
+        for dpi in (96, 120, 144, 192):  # 100%, 125%, 150%, 200%
+            for width, height in ((1280, 720), (1920, 1040), (2560, 1392), (3840, 2120)):
+                mons = [
+                    MonitorWorkArea(index=0, left=0, top=0, right=width, bottom=height, is_primary=True, dpi=dpi),
+                    MonitorWorkArea(index=1, left=-1920, top=0, right=0, bottom=1040, is_primary=False, dpi=120),
+                    MonitorWorkArea(index=2, left=width, top=120, right=width + 1920, bottom=1200, is_primary=False, dpi=96),
+                ]
+                for mon_idx, mon in enumerate(mons):
+                    for w, h in (ORB_COLLAPSED_SIZE, ORB_EXPANDED_SIZE):
+                        for corner in ("top_left", "top_right", "bottom_left", "bottom_right"):
+                            x, y, phys_w, phys_h, resolved = compute_orb_window_rect(
+                                corner, w, h, monitors=mons, monitor_index=mon_idx
+                            )
+                            assert resolved is mon
+                            assert (phys_w, phys_h) == scale_logical_size((w, h), mon.scale)
+                            assert mon.left <= x <= mon.right - phys_w
+                            assert mon.top <= y <= mon.bottom - phys_h
 
 
 class TestVoiceShortcutAndStateSync:

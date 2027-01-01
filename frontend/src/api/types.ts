@@ -1062,11 +1062,39 @@ export interface AutomationExecutionHistoryListResponse {
 }
 
 // ============================================================================
-// Three-Mode AI Provider & BYOK Types (Phases 8A–8B)
+// Three-Mode AI Provider & Advanced BYOK Types (Phases 8A–8E)
 // ============================================================================
 
 export type AIProviderId = 'local' | 'byok' | 'voxpilot_cloud';
-export type BYOKVendorId = 'openai' | 'anthropic' | 'google';
+export type BYOKVendorId =
+  | 'openai'
+  | 'anthropic'
+  | 'google'
+  | 'openrouter'
+  | 'openai_compatible';
+
+export interface BYOKApiKeyMetadata {
+  id: string;
+  name: string;
+  masked_key: string;
+  enabled: boolean;
+  is_default: boolean;
+  is_active: boolean;
+  validation_status: 'valid' | 'invalid' | 'unknown' | string;
+  last_validated_at?: string | null;
+  last_error?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CustomProviderConfig {
+  display_name: string;
+  base_url: string;
+  allow_private_network: boolean;
+  header_names: string[];
+  has_custom_headers: boolean;
+  supports_structured_output: boolean;
+}
 
 export interface BYOKVendorStatus {
   vendor: BYOKVendorId;
@@ -1076,6 +1104,17 @@ export interface BYOKVendorStatus {
   selected_model: string;
   capabilities: AIProviderCapabilities;
   models: AIProviderModelInfo[];
+  key_count?: number;
+  enabled_key_count?: number;
+  active_key_id?: string | null;
+  default_key_id?: string | null;
+  keys?: BYOKApiKeyMetadata[];
+  connection_status?: 'valid' | 'invalid' | 'configured' | 'not_configured' | string;
+  last_validated_at?: string | null;
+  favorite_models?: string[];
+  recent_models?: string[];
+  base_url?: string;
+  custom_config?: CustomProviderConfig | null;
 }
 
 export interface AIProviderCapabilities {
@@ -1102,6 +1141,9 @@ export interface AIProviderModelInfo {
   context_length?: number | null;
   supports_tools: boolean;
   supports_vision: boolean;
+  description?: string | null;
+  supports_structured_output?: boolean;
+  pricing?: Record<string, string> | null;
 }
 
 export interface AIProviderSummary {
@@ -1121,6 +1163,7 @@ export interface ProfileProviderConfig {
   byok_model?: string | null;
   has_byok_credential: boolean;
   cloud_tier?: string | null;
+  config?: Record<string, unknown>;
   updated_at?: string | null;
 }
 
